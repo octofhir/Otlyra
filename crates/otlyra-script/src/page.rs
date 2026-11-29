@@ -742,22 +742,19 @@ impl PageScripts {
             .and_then(|prepared| prepared.recv().ok());
         state.set_current_script(Some(element));
         let outcome = crate::dom::loan(document, state, || match (cache, key) {
-            (Some(cache), Some(key)) => {
-                let outcome = match prepared {
-                    Some(prepared) => {
-                        let specifier = prepared.specifier().to_owned();
-                        let outcome = Self::execute_prepared(host, prepared, &key, cache);
-                        cached_scripts.push((specifier, key));
-                        outcome
-                    }
-                    None => {
-                        let outcome = Self::execute_cached(host, source, &specifier, &key, cache);
-                        cached_scripts.push((specifier.clone(), key));
-                        outcome
-                    }
-                };
-                outcome
-            }
+            (Some(cache), Some(key)) => match prepared {
+                Some(prepared) => {
+                    let specifier = prepared.specifier().to_owned();
+                    let outcome = Self::execute_prepared(host, prepared, &key, cache);
+                    cached_scripts.push((specifier, key));
+                    outcome
+                }
+                None => {
+                    let outcome = Self::execute_cached(host, source, &specifier, &key, cache);
+                    cached_scripts.push((specifier.clone(), key));
+                    outcome
+                }
+            },
             _ => Self::execute(host, source, &specifier),
         });
         state.set_current_script(None);

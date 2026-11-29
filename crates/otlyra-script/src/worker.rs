@@ -339,10 +339,6 @@ impl Link {
     }
 }
 
-fn arg_string(ctx: &RuntimeNativeCtx<'_>, args: &[RuntimeValue], index: usize) -> String {
-    runtime_arg_to_string(args, index, ctx.heap())
-}
-
 /// Bytes as a string of the code units 0–255, which the glue turns back into
 /// bytes: how a body crosses into the isolate without a typed array API.
 fn latin1(bytes: &[u8]) -> String {
@@ -356,10 +352,9 @@ fn install(link: Link) -> RuntimeExtensionInstaller {
             "__otlyraWorkerPost",
             1,
             RuntimeNativeCall::Dynamic(Arc::new(
-                move |ctx: &mut RuntimeNativeCtx<'_>,
-                      args: &[RuntimeValue],
-                      _state: &[RuntimeValue]| {
-                    post.send(FromWorker::Message(post.id, arg_string(ctx, args, 0)));
+                move |ctx: &mut RuntimeNativeCtx<'_>, args, _state| {
+                    let message = runtime_arg_to_string(args, 0, ctx.heap());
+                    post.send(FromWorker::Message(post.id, message));
                     Ok(RuntimeValue::undefined())
                 },
             )),
@@ -369,9 +364,7 @@ fn install(link: Link) -> RuntimeExtensionInstaller {
             "__otlyraWorkerNext",
             0,
             RuntimeNativeCall::Dynamic(Arc::new(
-                move |ctx: &mut RuntimeNativeCtx<'_>,
-                      _args: &[RuntimeValue],
-                      _state: &[RuntimeValue]| {
+                move |ctx: &mut RuntimeNativeCtx<'_>, _args, _state| {
                     let item = next
                         .incoming
                         .lock()
@@ -389,10 +382,8 @@ fn install(link: Link) -> RuntimeExtensionInstaller {
             "__otlyraWorkerFetch",
             2,
             RuntimeNativeCall::Dynamic(Arc::new(
-                move |ctx: &mut RuntimeNativeCtx<'_>,
-                      args: &[RuntimeValue],
-                      _state: &[RuntimeValue]| {
-                    let url = arg_string(ctx, args, 0);
+                move |ctx: &mut RuntimeNativeCtx<'_>, args, _state| {
+                    let url = runtime_arg_to_string(args, 0, ctx.heap());
                     let script = args
                         .get(1)
                         .and_then(|value| value.as_boolean())
@@ -417,9 +408,7 @@ fn install(link: Link) -> RuntimeExtensionInstaller {
             "__otlyraWorkerClose",
             0,
             RuntimeNativeCall::Dynamic(Arc::new(
-                move |_ctx: &mut RuntimeNativeCtx<'_>,
-                      _args: &[RuntimeValue],
-                      _state: &[RuntimeValue]| {
+                move |_ctx: &mut RuntimeNativeCtx<'_>, _args, _state| {
                     close
                         .closing
                         .store(true, std::sync::atomic::Ordering::Relaxed);

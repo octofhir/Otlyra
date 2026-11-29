@@ -276,15 +276,14 @@ impl PageWorld {
 
     /// A frame and the frames inside it go, and its element shows nothing.
     pub(super) fn close_frame(&mut self, id: TabId) {
-        if let Some(frame) = self.frames.remove(&id) {
-            if let Some(page) = self
+        if let Some(frame) = self.frames.remove(&id)
+            && let Some(page) = self
                 .slots
                 .get_mut(&frame.parent)
                 .filter(|slot| slot.generation == frame.parent_generation)
                 .and_then(|slot| slot.page.as_mut())
-            {
-                page.forget_image(frame.element);
-            }
+        {
+            page.forget_image(frame.element);
         }
         self.close(id);
     }
