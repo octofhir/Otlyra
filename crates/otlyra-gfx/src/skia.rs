@@ -262,116 +262,119 @@ impl ShadowMasks {
     }
 }
 
-/// Parsing a font file is expensive and every glyph run asks for the same handful
-/// of fonts, so typefaces are cached by the identity of their backing blob rather
-/// than re-parsed per run.
+/// Skia copies the font bytes, so bound retained faces by both their count and
+/// their source size. Configured sizes are owned by the face they reference.
+const TYPEFACE_CACHE_BYTES: usize = 64 << 20;
+const TYPEFACE_CACHE_FACES: usize = 64;
+const FONT_SIZES_PER_FACE: usize = 16;
+
 #[derive(Default)]
 struct TypefaceCache {
-    /// Keyed by the blob's address, the face index, and the variation
-    /// coordinates: a bold instance of a variable font is a different typeface to
-    /// Skia, and the whole point of caching is not to build it twice.
-    entries: Vec<(usize, u32, Vec<i16>, sk::Typeface)>,
-    /// Configured fonts, keyed by typeface — blob, index *and* variation
-    /// coordinates — size and hinting.
-    ///
-    /// The coordinates belong in the key for the same reason they belong in the
-    /// typeface key: bold and regular of a variable font share a blob, so leaving
-    /// them out hands the bold run whichever weight was configured first.
-    ///
-    /// An `SkFont` is not a handle to a typeface; it is the key to a *strike* — the
-    /// rasterized glyphs at one size with one set of flags. Building a new one per
-    /// glyph run makes Skia rasterize the same glyphs again for every run on the
-    /// page, which costs the same whatever the window size, and on a text-heavy
-    /// page it is the single largest cost in the frame.
-    fonts: Vec<(usize, u32, Vec<i16>, u32, bool, sk::Font)>,
+    faces: std::collections::VecDeque<FontFace>,
+    bytes: usize,
     font_mgr: Option<sk::FontMgr>,
 }
 
-impl TypefaceCache {
-    /// A configured font for this typeface at this size, from the cache.
-    fn font(
-        &mut self,
-        font: &FontData,
-        normalized_coords: &[i16],
-        size: f32,
-        hint: bool,
-    ) -> Option<sk::Font> {
-        let key = font.data.as_ref().as_ptr() as usize;
-        // Size is compared by bits: it comes from a layout that produced the same
-        // number for every run at that size, so exact equality is what is wanted.
-        let bits = size.to_bits();
+struct FontFace {
+    blob_id: u64,
+    index: u32,
+    coords: Vec<i16>,
+    bytes: usize,
+    typeface: sk::Typeface,
+    sizes: std::collections::VecDeque<(u32, bool, sk::Font)>,
+}
 
-        if let Some((_, _, _, _, _, cached)) =
-            self.fonts.iter().find(|(k, index, coords, s, h, _)| {
-                *k == key
-                    && *index == font.index
-                    && coords.as_slice() == normalized_coords
-                    && *s == bits
-                    && *h == hint
-            })
+impl FontFace {
+    fn font(&mut self, size: f32, hint: bool) -> sk::Font {
+        let bits = size.to_bits();
+        if let Some(index) = self
+            .sizes
+            .iter()
+            .position(|(s, h, _)| (*s, *h) == (bits, hint))
         {
-            return Some(cached.clone());
+            let entry = self
+                .sizes
+                .remove(index)
+                .expect("the size was found in the cache");
+            let font = entry.2.clone();
+            self.sizes.push_back(entry);
+            return font;
         }
 
-        let typeface = self.get(font, normalized_coords)?;
-        let mut configured = sk::Font::from_typeface(typeface, size);
-        // Grid fitting must be off for transformed or animating text, which is
-        // exactly what `hint` reports.
-        configured.set_subpixel(!hint);
-        configured.set_hinting(if hint {
+        let mut font = sk::Font::from_typeface(self.typeface.clone(), size);
+        // Grid fitting is disabled for transformed or animating text.
+        font.set_subpixel(!hint);
+        font.set_hinting(if hint {
             sk::FontHinting::Slight
         } else {
             sk::FontHinting::None
         });
-        configured.set_edging(sk::font::Edging::AntiAlias);
-
-        self.fonts.push((
-            key,
-            font.index,
-            normalized_coords.to_vec(),
-            bits,
-            hint,
-            configured.clone(),
-        ));
-        Some(configured)
+        font.set_edging(sk::font::Edging::AntiAlias);
+        if self.sizes.len() == FONT_SIZES_PER_FACE {
+            self.sizes.pop_front();
+        }
+        self.sizes.push_back((bits, hint, font.clone()));
+        font
     }
+}
 
-    fn get(&mut self, font: &FontData, normalized_coords: &[i16]) -> Option<sk::Typeface> {
-        // `Blob` is reference-counted and shared, so its data pointer is a stable
-        // identity for as long as anyone holds the font.
-        let key = font.data.as_ref().as_ptr() as usize;
-        let index = font.index;
-
-        if let Some((_, _, _, typeface)) = self.entries.iter().find(|(k, i, coords, _)| {
-            *k == key && *i == index && coords.as_slice() == normalized_coords
+impl TypefaceCache {
+    /// A configured font for this face at this size, from the cache.
+    fn font(&mut self, font: &FontData, coords: &[i16], size: f32, hint: bool) -> Option<sk::Font> {
+        // The blob ID survives clones and cannot be reused when a font is freed.
+        let blob_id = font.data.id();
+        if let Some(index) = self.faces.iter().position(|face| {
+            face.blob_id == blob_id && face.index == font.index && face.coords == coords
         }) {
-            return Some(typeface.clone());
+            let mut face = self
+                .faces
+                .remove(index)
+                .expect("the face was found in the cache");
+            let font = face.font(size, hint);
+            self.faces.push_back(face);
+            return Some(font);
         }
 
         let font_mgr = self.font_mgr.get_or_insert_with(sk::FontMgr::new);
         let bytes = font.data.as_ref();
-        let base = match font_mgr.new_from_bytes(bytes, index) {
-            Some(typeface) => typeface,
-            // A face inside a font collection: the platform's font manager here
-            // takes a collection only at index zero, so the face is lifted out into
-            // a font of its own and handed over as that. Without this, every face
-            // past the first in a `.ttc` — which on this platform is every bold and
-            // italic monospace — draws nothing at all.
+        let (base, byte_count) = match font_mgr.new_from_bytes(bytes, font.index) {
+            Some(typeface) => (typeface, bytes.len()),
+            // Some platform font managers can only read the first face in a
+            // collection. Extract the requested face as a separate font.
             None => {
-                let extracted = face_from_collection(bytes, index as usize)?;
-                font_mgr.new_from_bytes(&extracted, 0)?
+                let extracted = face_from_collection(bytes, font.index as usize)?;
+                (font_mgr.new_from_bytes(&extracted, 0)?, extracted.len())
             }
         };
         let typeface = instantiate(
             &base,
-            normalized_coords,
-            &axis_segment_maps(bytes, index as usize),
+            coords,
+            &axis_segment_maps(bytes, font.index as usize),
         )
         .unwrap_or(base);
-
-        self.entries
-            .push((key, index, normalized_coords.to_vec(), typeface.clone()));
-        Some(typeface)
+        let mut face = FontFace {
+            blob_id,
+            index: font.index,
+            coords: coords.to_vec(),
+            bytes: byte_count,
+            typeface,
+            sizes: Default::default(),
+        };
+        let configured = face.font(size, hint);
+        if face.bytes <= TYPEFACE_CACHE_BYTES {
+            while self.faces.len() >= TYPEFACE_CACHE_FACES
+                || self.bytes + face.bytes > TYPEFACE_CACHE_BYTES
+            {
+                let oldest = self
+                    .faces
+                    .pop_front()
+                    .expect("only a nonempty cache can be over budget");
+                self.bytes -= oldest.bytes;
+            }
+            self.bytes += face.bytes;
+            self.faces.push_back(face);
+        }
+        Some(configured)
     }
 }
 
