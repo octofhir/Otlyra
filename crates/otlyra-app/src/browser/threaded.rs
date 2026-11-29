@@ -29,6 +29,7 @@ use super::{Browser, SURFACE_CHROME, SURFACE_SYSTEM, Tab, TabId};
 
 // Distinct from a content layer so replacing a loading placeholder is full damage.
 const LAYER_PLACEHOLDER: u64 = 4;
+const LAYER_TAB_DRAWER: u64 = 5;
 
 /// Tab metadata for native chrome; navigation histories stay with the owner.
 #[derive(Clone, PartialEq, Eq)]
@@ -318,6 +319,9 @@ pub struct WindowBrowser {
     traversal_forward: bool,
     interface: bool,
     chrome_device: Option<Scaled>,
+    chrome_epoch: u64,
+    sidebar_device: Option<Scaled>,
+    sidebar_epoch: u64,
     mark: Option<otlyra_gfx::peniko::ImageData>,
     blank: Option<BlankScene>,
     blank_epoch: u64,
@@ -553,6 +557,9 @@ impl WindowBrowser {
             traversal_forward: true,
             interface,
             chrome_device: None,
+            chrome_epoch: 0,
+            sidebar_device: None,
+            sidebar_epoch: 0,
             mark,
             blank: None,
             blank_epoch: 0,
@@ -1031,6 +1038,14 @@ impl WindowBrowser {
     }
 }
 
+impl WindowBrowser {
+    /// Use the animated tab drawer in the visible browser window.
+    pub fn use_sidebar_tabs(&mut self) {
+        self.ui
+            .enable_sidebar(otlyra_platform::prefers_reduced_motion());
+    }
+}
+
 impl Drop for WindowBrowser {
     fn drop(&mut self) {
         // A running callback must not turn closing the native window into a
@@ -1042,7 +1057,8 @@ impl Drop for WindowBrowser {
 impl Painter for WindowBrowser {
     fn handle_event(&mut self, event: PlatformEvent) -> FrameRequest {
         let pointer = self.pointer;
-        let popup = self.ui.popup_open() || self.ui.pointer_captured();
+        let popup =
+            self.ui.popup_open() || self.ui.pointer_captured() || self.ui.sidebar_owns_pointer();
         let before = (
             self.chrome_focused,
             self.ui.focused(),
@@ -1059,7 +1075,7 @@ impl Painter for WindowBrowser {
             self.ui.find.clone(),
             self.ui.popup_open(),
         );
-        let hover = matches!(event, PlatformEvent::PointerMoved { x, y } if pointer != (x, y) && (popup || self.interface && (pointer.1 < UI_HEIGHT || y < UI_HEIGHT)));
+        let hover = matches!(event, PlatformEvent::PointerMoved { x, y } if pointer != (x, y) && (popup || self.interface && (pointer.1 < UI_HEIGHT || y < UI_HEIGHT || self.ui.sidebar_owns_pointer() || self.ui.sidebar_animating())));
         if self.visible_dirty
             || before != after
             || hover
@@ -1089,6 +1105,7 @@ impl Painter for WindowBrowser {
             && self.snapshot.window_visible
             && self.snapshot.next == FrameRequest::Vsync)
             || self.tabs.iter().any(|tab| tab.loading)
+            || self.ui.sidebar_animating()
         {
             FrameRequest::Vsync
         } else {
@@ -1139,6 +1156,14 @@ impl Painter for WindowBrowser {
                     self.send(None, UiAction::None, Some(event), false, None);
                 }
             }
+            PlatformEvent::PointerLeft => {
+                if !self.content_pressed && !self.ui.pointer_captured() {
+                    self.pointer = (-1.0, -1.0);
+                }
+                if self.interface {
+                    self.visible_dirty |= self.ui.pointer_left();
+                }
+            }
             PlatformEvent::PointerPressed { clicks }
                 if self.interface && self.ui.owns_pointer() && !self.content_pressed =>
             {
@@ -1175,7 +1200,24 @@ impl Painter for WindowBrowser {
                 if key == Key::Tab {
                     self.traversal_forward = !modifiers.shift;
                 }
-                if modifiers.control
+                if self.interface
+                    && self.ui.sidebar_enabled()
+                    && modifiers.is_accelerator()
+                    && modifiers.shift
+                    && matches!(key, Key::Character('s' | 'S'))
+                {
+                    self.ui.toggle_sidebar();
+                    self.visible_dirty = true;
+                } else if self.interface
+                    && key == Key::Escape
+                    && !self.ui.popup_open()
+                    && !self.ui.address_focused()
+                    && !self.ui.address_wants_keyboard()
+                    && !self.ui.pointer_captured()
+                    && self.ui.dismiss_sidebar()
+                {
+                    self.visible_dirty = true;
+                } else if modifiers.control
                     && !modifiers.command
                     && !modifiers.alt
                     && matches!(key, Key::Tab | Key::PageUp | Key::PageDown)
@@ -1258,7 +1300,10 @@ impl Painter for WindowBrowser {
             PlatformEvent::Scroll {
                 x, y, modifiers, ..
             } if !modifiers.is_accelerator() && self.ui.owns_pointer() && self.interface => {
-                if self.pointer.1 < crate::ui::TAB_STRIP_HEIGHT && !self.ui.popup_open() {
+                if !self.ui.popup_open() && self.ui.sidebar_owns_pointer() {
+                    self.ui.scroll_sidebar(y);
+                    self.visible_dirty = true;
+                } else if self.pointer.1 < crate::ui::TAB_STRIP_HEIGHT && !self.ui.popup_open() {
                     self.ui
                         .scroll_tabs_by(if x.abs() > y.abs() { x } else { y });
                 }
@@ -1326,6 +1371,7 @@ impl Painter for WindowBrowser {
             }
             _ => {
                 if matches!(event, PlatformEvent::PointerPressed { .. }) {
+                    self.visible_dirty |= self.ui.dismiss_sidebar();
                     self.content_pressed = true;
                     self.content_chrome = self.tabs[self.active].system.is_some()
                         || self.snapshot.picking
@@ -1464,6 +1510,14 @@ impl Painter for WindowBrowser {
         }
         self.request_frame(viewport);
         let tab_id = self.tabs[self.active].id;
+        // Hidden tabs keep their published scene. A temporary scaled copy only
+        // helps while a tab is the one actually being presented.
+        if self
+            .presented_content
+            .is_none_or(|(presented, _)| presented != tab_id)
+        {
+            self.scene_device.retain(|(id, _), _| *id == tab_id);
+        }
         let mut layers = self
             .scenes
             .get(&self.tabs[self.active].id)
@@ -1566,24 +1620,54 @@ impl Painter for WindowBrowser {
                 spinner,
                 &mut self.text,
             );
+            if self.chrome_device.as_ref().is_none_or(|(old, scale, _)| {
+                !Arc::ptr_eq(old, &logical) || *scale != viewport.scale_factor
+            }) {
+                self.chrome_epoch = self.chrome_epoch.wrapping_add(1);
+            }
             let list = scaled(&mut self.chrome_device, logical, viewport.scale_factor);
+            if let Some((rect, logical)) = self.ui.sidebar_frame() {
+                if self.sidebar_device.as_ref().is_none_or(|(old, scale, _)| {
+                    !Arc::ptr_eq(old, &logical) || *scale != viewport.scale_factor
+                }) {
+                    self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
+                }
+                let list = scaled(&mut self.sidebar_device, logical, viewport.scale_factor);
+                let device = |value: f64| (value * viewport.scale_factor).round() as u32;
+                let x = device(rect.x).min(viewport.width);
+                let y = device(rect.y).min(viewport.height);
+                layers.push(SceneLayer {
+                    id: LayerId(LAYER_TAB_DRAWER),
+                    rect: LayerRect {
+                        x,
+                        y,
+                        width: device(rect.x + rect.width)
+                            .min(viewport.width)
+                            .saturating_sub(x),
+                        height: device(rect.y + rect.height)
+                            .min(viewport.height)
+                            .saturating_sub(y),
+                    },
+                    epoch: self.sidebar_epoch,
+                    list,
+                    offsets: Vec::new(),
+                    background: None,
+                    dirty: None,
+                });
+            }
             layers.push(SceneLayer {
                 id: LayerId(LAYER_CHROME),
                 rect: LayerRect {
                     x: 0,
                     y: 0,
                     width: viewport.width,
-                    height: if self.ui.popup_open() {
+                    height: if self.ui.chrome_overlays_page() {
                         viewport.height
                     } else {
                         ((UI_HEIGHT * viewport.scale_factor).round() as u32).min(viewport.height)
                     },
                 },
-                epoch: self
-                    .ui
-                    .builds()
-                    .wrapping_add(self.ui.tab_builds())
-                    .wrapping_add(self.ui.toolbar_builds()),
+                epoch: self.chrome_epoch,
                 list,
                 offsets: Vec::new(),
                 background: None,
@@ -1609,6 +1693,7 @@ fn copy_layer(
 ) -> SceneLayer {
     let ratio = viewport.scale_factor / old.scale_factor;
     let list = if ratio == 1.0 {
+        *cache = None;
         Arc::clone(&layer.list)
     } else {
         scaled(cache, Arc::clone(&layer.list), ratio)

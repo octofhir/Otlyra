@@ -32,6 +32,7 @@ impl Browser {
             | UiAction::FindHit(_)
             | UiAction::CloseFind
             | UiAction::ToggleMenu
+            | UiAction::ToggleSidebar
             | UiAction::DismissPopup
             | UiAction::ScrollTabs(_) => {}
             UiAction::FindStep(forward) => self.step_match(forward),

@@ -508,6 +508,7 @@ impl<A> Widget<A> for Slider<A> {
     fn event(&mut self, event: &Event, cx: &mut Cx) -> Option<A> {
         let inside = cx.hovered(self.rect.inflate(4.0));
         match event {
+            Event::PointerHit if inside => Some((self.on_change)(self.value_at(cx.pointer.0))),
             Event::PointerPressed if inside => {
                 self.value = self.value_at(cx.pointer.0);
                 Some((self.on_change)(self.value))
@@ -822,7 +823,7 @@ impl<A> Widget<A> for TextInput<A> {
 
     fn event(&mut self, event: &Event, cx: &mut Cx) -> Option<A> {
         match event {
-            Event::PointerPressed if cx.hovered(self.rect) => {
+            Event::PointerHit | Event::PointerPressed if cx.hovered(self.rect) => {
                 Some((self.on_hit)(FieldHit::Press {
                     offset: self.offset_at(cx.pointer.0),
                     clicks: cx.clicks,
@@ -1352,6 +1353,14 @@ mod tests {
         // A press at the far end of the track is the maximum; a press off the
         // track entirely is not this slider's business at all.
         cx.pointer = (99.0, 10.0);
+        assert_eq!(
+            slider.event(&Event::PointerHit, &mut cx),
+            Some(Act::Set(99))
+        );
+        assert_eq!(
+            slider.value, 25.0,
+            "a hit test must preserve the slider value"
+        );
         assert_eq!(
             slider.event(&Event::PointerPressed, &mut cx),
             Some(Act::Set(99))

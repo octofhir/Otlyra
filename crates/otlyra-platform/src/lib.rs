@@ -56,6 +56,18 @@ use std::time::Instant;
 /// would be a hundred lines that can only ever fall behind it.
 pub use accesskit;
 
+/// Whether the system asks applications to avoid motion in their own UI.
+pub fn prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The drawable area, in device pixels, plus the factor that produced it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Viewport {
@@ -187,6 +199,8 @@ pub enum PlatformEvent {
         /// Vertical position.
         y: f64,
     },
+    /// The primary pointer left the window.
+    PointerLeft,
     /// The primary pointer button went down at the last reported position.
     PointerPressed {
         /// How many presses this is the latest of: `1` for a click, `2` for a

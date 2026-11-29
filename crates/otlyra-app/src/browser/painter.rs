@@ -135,11 +135,11 @@ impl Painter for Browser {
         let inspector_changed =
             self.inspector.open && (previous_pointer.1 >= dock_top || y >= dock_top);
         let picker_highlight_changed = picking_before && selected_before != self.inspector.selected;
-        let system_page_changed = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|tab| tab.system.is_some())
-            && (previous_pointer.1 >= UI_HEIGHT || y >= UI_HEIGHT);
+        let system_page_changed = match self.tabs[self.active].system {
+            Some(SystemPage::Settings) => self.settings.pointer_needs_frame(),
+            Some(_) => previous_pointer.1 >= UI_HEIGHT || y >= UI_HEIGHT,
+            None => false,
+        };
         let request = if chrome_changed
             || inspector_changed
             || picker_highlight_changed
@@ -519,7 +519,9 @@ impl Browser {
                     // what a drag is made of.
                     Some(SystemPage::Settings) => {
                         let action = self.settings.pointer_moved(x, y);
-                        self.handle_settings_action(&action);
+                        if action != crate::settings::Action::None {
+                            self.handle_settings_action(&action);
+                        }
                     }
                     Some(SystemPage::History) => self.history_page.pointer_moved(x, y),
                     Some(SystemPage::Downloads) => self.downloads_page.pointer_moved(x, y),

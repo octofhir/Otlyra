@@ -1319,6 +1319,9 @@ impl ApplicationHandler for WindowedApp<'_> {
                     y: self.pointer.1,
                 });
             }
+            WindowEvent::PointerLeft { primary: true, .. } => {
+                self.deliver(PlatformEvent::PointerLeft);
+            }
 
             WindowEvent::PointerButton { state, button, .. } => {
                 // A touch presses as the primary button does; a pointer with no

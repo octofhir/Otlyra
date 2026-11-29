@@ -142,12 +142,12 @@ impl Browser {
             // A browser page takes the whole content area: it is not a document
             // in a tab, it is the browser looked at from the front.
             let content = crate::ui::Rect::new(0.0, g.top, g.width, g.content_height);
+            if system == SystemPage::Settings {
+                let logical = self.settings.display_list(content, &mut self.text);
+                return scaled(&mut self.settings_device, logical, g.scale_factor);
+            }
             let mut list = otlyra_gfx::DisplayList::new();
             match system {
-                SystemPage::Settings => {
-                    self.settings
-                        .build_display_list(content, &mut self.text, &mut list);
-                }
                 SystemPage::History => {
                     self.history_page.build_display_list(
                         content,

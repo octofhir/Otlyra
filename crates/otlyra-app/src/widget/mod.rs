@@ -207,6 +207,8 @@ impl Insets {
 pub enum Event {
     /// The pointer moved to [`Cx::pointer`].
     PointerMoved,
+    /// Ask what a press at [`Cx::pointer`] would do, without changing the widget.
+    PointerHit,
     /// The primary pointer button went down at [`Cx::pointer`].
     PointerPressed,
     /// It came back up.
@@ -232,7 +234,7 @@ impl Event {
     pub fn from_pointer(&self) -> bool {
         matches!(
             self,
-            Self::PointerMoved | Self::PointerPressed | Self::PointerReleased
+            Self::PointerMoved | Self::PointerHit | Self::PointerPressed | Self::PointerReleased
         )
     }
 }
@@ -702,6 +704,8 @@ pub struct Cx<'a> {
     pub fonts: FontStack,
     /// Every colour and measurement the interface is drawn from.
     pub theme: Theme,
+    /// Optional collection of the rectangles whose paint depends on the pointer.
+    pub(crate) paint_hover: Option<Vec<Rect>>,
 }
 
 impl<'a> Cx<'a> {
@@ -718,6 +722,7 @@ impl<'a> Cx<'a> {
             claim: None,
             fonts: FontStack::parse_css("system-ui, sans-serif"),
             theme: Theme::light(),
+            paint_hover: None,
         }
     }
 
@@ -1256,6 +1261,11 @@ impl<A> Widget<A> for Background<A> {
     }
 
     fn draw(&mut self, cx: &mut Cx, list: &mut DisplayList) {
+        if (self.hover.is_some() || self.press.is_some() && cx.pointer_down)
+            && let Some(regions) = &mut cx.paint_hover
+        {
+            regions.push(self.rect);
+        }
         let color = match (self.press, self.hover) {
             (Some(press), _) if cx.pressed(self.rect) => press,
             (_, Some(hover)) if cx.hovered(self.rect) => hover,
@@ -2329,11 +2339,13 @@ impl<A: Clone> Widget<A> for Button<A> {
             return None;
         }
         match event {
-            Event::PointerPressed if cx.hovered(self.rect) => {
+            Event::PointerHit | Event::PointerPressed if cx.hovered(self.rect) => {
                 // A button that can be dragged takes the pointer with the
                 // press, so the rest of the drag reaches it wherever it has
                 // moved to by then.
-                if let Some(capture) = self.capture {
+                if matches!(event, Event::PointerPressed)
+                    && let Some(capture) = self.capture
+                {
                     cx.take_pointer(capture);
                 }
                 Some(self.action.clone())

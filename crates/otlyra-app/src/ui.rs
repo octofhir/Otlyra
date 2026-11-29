@@ -21,6 +21,8 @@ use otlyra_gfx::{DisplayItem, DisplayList};
 use otlyra_platform::{Cursor, Key, Modifiers};
 use otlyra_text::TextEngine;
 
+mod sidebar;
+
 pub use crate::widget::Rect;
 
 use crate::clipboard::Clipboard;
@@ -425,6 +427,8 @@ pub enum UiAction {
     /// Never reaches the browser: the menu is the interface's own state, like
     /// the caret in the address field.
     ToggleMenu,
+    /// Show or hide the native tab drawer.
+    ToggleSidebar,
     /// Slide the tab strip by a screenful in this direction.
     ///
     /// Never reaches the browser either: where the strip is scrolled to is the
@@ -696,6 +700,7 @@ pub struct TabLabel {
 #[derive(Clone, PartialEq)]
 struct Appearance {
     width: f64,
+    sidebar: Option<sidebar::Look>,
     tabs: Vec<(u64, String, bool)>,
     active: usize,
     history: (bool, bool),
@@ -745,6 +750,31 @@ struct FindLook {
 }
 
 impl Appearance {
+    fn pointer_in_band(&self, top: f64, bottom: f64) -> Option<(f64, f64, bool)> {
+        let (x, y) = self.pointer;
+        (x >= 0.0 && y >= top && y < bottom).then_some((x, y, self.pointer_down))
+    }
+
+    fn same_chrome(&self, other: &Self) -> bool {
+        let (Some(sidebar), Some(other_sidebar)) = (self.sidebar, other.sidebar) else {
+            return false;
+        };
+        if sidebar.title_opacity() != other_sidebar.title_opacity() {
+            return false;
+        }
+        let mut chrome = self.clone();
+        chrome.sidebar = other.sidebar;
+        if self.popup.is_none()
+            && other.popup.is_none()
+            && self.pointer_in_band(0.0, UI_HEIGHT).is_none()
+            && other.pointer_in_band(0.0, UI_HEIGHT).is_none()
+        {
+            chrome.pointer = other.pointer;
+            chrome.pointer_down = other.pointer_down;
+        }
+        chrome == *other
+    }
+
     /// Whether two frames differ only in what the address field draws.
     fn same_except_address(&self, other: &Self) -> bool {
         let mut without_address = self.clone();
@@ -761,9 +791,9 @@ struct TabAppearance {
     tabs: Vec<(u64, String, bool)>,
     active: usize,
     spinner: Option<f32>,
-    pointer: Option<(f64, f64, bool)>,
     focus: Option<FocusId>,
     tab_scroll: f64,
+    title_opacity: f32,
 }
 
 struct TabStripRenderNode;
@@ -773,8 +803,7 @@ struct TabRenderNode;
 struct ToolbarAppearance {
     width: f64,
     history: (bool, bool),
-    spinner: Option<f32>,
-    pointer: Option<(f64, f64, bool)>,
+    loading: bool,
     address: String,
     caret: Option<usize>,
     selection: Option<std::ops::Range<usize>>,
@@ -942,6 +971,7 @@ impl Popup {
 
 /// The interface's own state: what is focused, where the pointer is, what is typed.
 pub struct BrowserUi {
+    sidebar: Option<sidebar::Sidebar>,
     /// The address field.
     pub address: TextField,
     /// The find bar's own field: what is being looked for on the page.
@@ -1104,6 +1134,7 @@ impl BrowserUi {
         let tab_runtime_root =
             tab_runtime.mount(None, WidgetType::of::<TabStripRenderNode>(), None);
         Self {
+            sidebar: None,
             address: TextField::default(),
             find: TextField::default(),
             find_status: FindStatus::default(),
@@ -1224,6 +1255,15 @@ impl BrowserUi {
     /// one that knows which offset the pointer is over.
     pub fn pointer_moved(&mut self, x: f64, y: f64, text: &mut TextEngine) -> UiAction {
         self.pointer = (x, y);
+        if let Some(sidebar) = &mut self.sidebar {
+            sidebar.pointer_moved(
+                self.pointer,
+                self.pointer_down || self.popup.is_some(),
+                &self.tab_places,
+                std::time::Instant::now(),
+            );
+            self.drop_sidebar_focus();
+        }
         self.rest_on_what_is_under_the_pointer();
         if self.press_origin.is_none() {
             return UiAction::None;
@@ -1232,7 +1272,7 @@ impl BrowserUi {
         // which is the whole of what capture buys: the tab under the pointer
         // must not answer a drag that belongs to the tab being dragged.
         if self.capture.is_some() {
-            return self.drag_moved(x);
+            return self.drag_moved(if self.sidebar.is_some() { y } else { x });
         }
         let mut cx = self.cx(text);
         let action = self
@@ -1247,23 +1287,48 @@ impl BrowserUi {
         UiAction::None
     }
 
+    pub(crate) fn pointer_left(&mut self) -> bool {
+        let dirty = self.owns_pointer() || self.resting.is_some();
+        if !self.pointer_down {
+            self.pointer = (-1.0, -1.0);
+            self.resting = None;
+            if let Some(sidebar) = &mut self.sidebar {
+                sidebar.pointer_moved(
+                    self.pointer,
+                    false,
+                    &self.tab_places,
+                    std::time::Instant::now(),
+                );
+                self.drop_sidebar_focus();
+            }
+        }
+        dirty || self.sidebar_animating()
+    }
+
     /// The pointer moved while a tab holds it.
     ///
     /// Nothing happens until it has travelled far enough for the press to be a
     /// drag; after that, the tab is asked to sit wherever the pointer is, which
     /// is whichever tab's rectangle the pointer is over in the frame on screen.
-    fn drag_moved(&mut self, x: f64) -> UiAction {
+    fn drag_moved(&mut self, position: f64) -> UiAction {
         let Some(drag) = self.drag.as_mut() else {
             return UiAction::None;
         };
         if !drag.started {
-            if (x - drag.origin).abs() < DRAG_THRESHOLD {
+            if (position - drag.origin).abs() < DRAG_THRESHOLD {
                 return UiAction::None;
             }
             drag.started = true;
         }
         let id = drag.id;
         let places = self.tab_places.borrow();
+        let extent = |rect: &Rect| {
+            if self.sidebar.is_some() {
+                (rect.y, rect.height)
+            } else {
+                (rect.x, rect.width)
+            }
+        };
         let at = places.iter().position(|(key, _)| *key == id);
         // Where the pointer is, among the tabs as they were last drawn. Past
         // the last tab's right edge means the end of the strip, and past the
@@ -1271,14 +1336,18 @@ impl BrowserUi {
         // sideways still says which end it is heading for.
         let over = places
             .iter()
-            .position(|(_, rect)| x >= rect.x && x < rect.x + rect.width)
+            .position(|(_, rect)| {
+                let (start, size) = extent(rect);
+                position >= start && position < start + size
+            })
             .or_else(|| {
                 let last = places.len().checked_sub(1)?;
                 let (_, first_rect) = places.first()?;
                 let (_, last_rect) = places.last()?;
-                if x >= last_rect.x + last_rect.width {
+                let (last_start, last_size) = extent(last_rect);
+                if position >= last_start + last_size {
                     Some(last)
-                } else if x < first_rect.x {
+                } else if position < extent(first_rect).0 {
                     Some(0)
                 } else {
                     None
@@ -1530,7 +1599,9 @@ impl BrowserUi {
     /// An open menu counts as the interface wherever it reaches, which is how a
     /// press on the panel stops being a press on the document under it.
     pub fn owns_pointer(&self) -> bool {
-        self.pointer.1 < UI_HEIGHT || self.popup_owns(self.pointer.0, self.pointer.1)
+        self.pointer.0 >= 0.0 && self.pointer.1 >= 0.0 && self.pointer.1 < UI_HEIGHT
+            || self.sidebar_owns_pointer()
+            || self.popup_owns(self.pointer.0, self.pointer.1)
     }
 
     /// Whether a press at `x`, `y` belongs to the open popup.
@@ -1566,7 +1637,7 @@ impl BrowserUi {
         // called, and a panel left over the control they just pressed is in
         // the way of seeing what the press did.
         self.resting = None;
-        if self.pointer.1 >= UI_HEIGHT && !self.popup_open() {
+        if self.pointer.1 >= UI_HEIGHT && !self.popup_open() && !self.sidebar_owns_pointer() {
             // The press belongs to the page, and it takes focus away from the
             // address field — which is what every browser does, and what makes
             // typing after clicking a page do nothing surprising.
@@ -1593,7 +1664,11 @@ impl BrowserUi {
                 .map(|from| TabDrag {
                     id,
                     from,
-                    origin: self.pointer.0,
+                    origin: if self.sidebar.is_some() {
+                        self.pointer.1
+                    } else {
+                        self.pointer.0
+                    },
                     started: false,
                 });
         }
@@ -1627,6 +1702,10 @@ impl BrowserUi {
             }
             Some(UiAction::ToggleMenu) => {
                 self.toggle_menu();
+                UiAction::None
+            }
+            Some(UiAction::ToggleSidebar) => {
+                self.toggle_sidebar();
                 UiAction::None
             }
             // Where the strip is slid to is the interface's own, so the press
@@ -1947,6 +2026,10 @@ impl BrowserUi {
                 self.toggle_menu();
                 UiAction::None
             }
+            Some(UiAction::ToggleSidebar) => {
+                self.toggle_sidebar();
+                UiAction::None
+            }
             Some(UiAction::ScrollTabs(forward)) => {
                 self.scroll_tabs_page(forward);
                 UiAction::None
@@ -2170,6 +2253,72 @@ impl BrowserUi {
         self.tab_scroll = (self.tab_scroll + delta).clamp(0.0, self.tab_overflow.get());
     }
 
+    pub(crate) fn enable_sidebar(&mut self, reduce_motion: bool) {
+        self.sidebar = Some(sidebar::Sidebar::new(reduce_motion));
+        self.cache = None;
+        self.tab_appearance = None;
+    }
+
+    pub(crate) fn sidebar_enabled(&self) -> bool {
+        self.sidebar.is_some()
+    }
+
+    pub(crate) fn sidebar_owns_pointer(&self) -> bool {
+        self.sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.contains(self.pointer.0, self.pointer.1))
+    }
+
+    pub(crate) fn sidebar_animating(&self) -> bool {
+        self.sidebar
+            .as_ref()
+            .is_some_and(sidebar::Sidebar::animating)
+    }
+
+    pub(crate) fn sidebar_frame(&self) -> Option<(Rect, std::sync::Arc<DisplayList>)> {
+        self.sidebar.as_ref().map(sidebar::Sidebar::frame)
+    }
+
+    pub(crate) fn chrome_overlays_page(&self) -> bool {
+        self.popup_open() || self.tooltip().is_some()
+    }
+
+    pub(crate) fn scroll_sidebar(&mut self, delta: f64) {
+        if let Some(sidebar) = &mut self.sidebar {
+            sidebar.scroll_by(delta);
+        }
+    }
+
+    pub(crate) fn dismiss_sidebar(&mut self) -> bool {
+        let closed = self
+            .sidebar
+            .as_mut()
+            .is_some_and(|sidebar| sidebar.close(std::time::Instant::now()));
+        if closed {
+            self.drop_sidebar_focus();
+        }
+        closed
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self) {
+        if let Some(sidebar) = &mut self.sidebar {
+            sidebar.toggle(std::time::Instant::now());
+            self.resting = None;
+            self.drop_sidebar_focus();
+        }
+    }
+
+    fn drop_sidebar_focus(&mut self) {
+        if self.sidebar.as_ref().is_some_and(|sidebar| !sidebar.open())
+            && self
+                .focused
+                .is_some_and(|id| id as usize >= self.toolbar_focus_end)
+            && self.focus.scope(self.focused).is_none()
+        {
+            self.focused = None;
+        }
+    }
+
     /// Slide it by most of a screenful, which is what a chevron means.
     ///
     /// Most rather than all: a page that moved exactly its own width would put
@@ -2237,6 +2386,15 @@ impl BrowserUi {
 
         let mut appearance = Appearance {
             width,
+            sidebar: self.sidebar.as_mut().map(|sidebar| {
+                sidebar.look(
+                    width,
+                    height,
+                    tabs.get(active).map(|tab| tab.id),
+                    &self.tab_places,
+                    std::time::Instant::now(),
+                )
+            }),
             tabs: tabs
                 .iter()
                 .map(|tab| (tab.id, tab.title.clone(), tab.loading))
@@ -2251,7 +2409,11 @@ impl BrowserUi {
             // over the document, which is what made scrolling with the mouse
             // moving lag. A press in progress and an open menu both reach past the
             // toolbar's edge, so the real pointer stands then.
-            pointer: if self.pointer.1 >= UI_HEIGHT && !self.popup_open() && !self.pointer_down {
+            pointer: if self.pointer.1 >= UI_HEIGHT
+                && !self.popup_open()
+                && !self.pointer_down
+                && !self.sidebar_owns_pointer()
+            {
                 (-1.0, -1.0)
             } else {
                 self.pointer
@@ -2289,6 +2451,10 @@ impl BrowserUi {
             return std::sync::Arc::clone(list_of);
         }
 
+        let previous_chrome = self.cache.as_ref().and_then(|(old, list)| {
+            old.same_chrome(&appearance)
+                .then(|| std::sync::Arc::clone(list))
+        });
         let address_only = self
             .cache
             .as_ref()
@@ -2320,7 +2486,22 @@ impl BrowserUi {
         // testing have to reach it there.
         let surface = Size::new(width, height.max(UI_HEIGHT));
         let mut cx = self.cx(text);
-        let mut root = self.build(&mut cx);
+        let sidebar_panel =
+            self.sidebar
+                .as_ref()
+                .zip(appearance.sidebar)
+                .and_then(|(sidebar, look)| {
+                    sidebar.panel(
+                        look,
+                        tabs,
+                        active,
+                        spinner,
+                        &self.focus,
+                        &mut cx,
+                        &self.tab_places,
+                    )
+                });
+        let mut root = self.build(&mut cx, sidebar_panel);
         root.measure(surface, &mut cx);
         root.place(Rect::new(0.0, 0.0, surface.width, surface.height), &mut cx);
         root.draw(&mut cx, list);
@@ -2393,7 +2574,7 @@ impl BrowserUi {
         // The focus halo reaches three logical pixels outside the field and
         // antialiasing can touch one more.
         self.dirty = address_only.then(|| field.inflate(4.0));
-        let built = std::sync::Arc::new(built);
+        let built = previous_chrome.unwrap_or_else(|| std::sync::Arc::new(built));
         self.cache = Some((appearance, std::sync::Arc::clone(&built)));
         built
     }
@@ -2409,36 +2590,27 @@ impl BrowserUi {
         spinner: Option<f32>,
         text: &mut TextEngine,
     ) {
-        let tab_pointer = (appearance.pointer.0 >= 0.0
-            && appearance.pointer.1 >= 0.0
-            && appearance.pointer.1 < TAB_STRIP_HEIGHT)
-            .then_some((
-                appearance.pointer.0,
-                appearance.pointer.1,
-                appearance.pointer_down,
-            ));
-        let toolbar_pointer = (appearance.pointer.0 >= 0.0
-            && appearance.pointer.1 >= TAB_STRIP_HEIGHT
-            && appearance.pointer.1 < UI_HEIGHT)
-            .then_some((
-                appearance.pointer.0,
-                appearance.pointer.1,
-                appearance.pointer_down,
-            ));
+        let pointer_changed = |top, bottom| {
+            self.cache
+                .as_ref()
+                .and_then(|(old, _)| old.pointer_in_band(top, bottom))
+                != appearance.pointer_in_band(top, bottom)
+        };
+        let tab_pointer_changed = pointer_changed(0.0, TAB_STRIP_HEIGHT);
+        let toolbar_pointer_changed = pointer_changed(TAB_STRIP_HEIGHT, UI_HEIGHT);
         let tab_appearance = TabAppearance {
             width: appearance.width,
             tabs: appearance.tabs.clone(),
             active: appearance.active,
             spinner: appearance.spinner,
-            pointer: tab_pointer,
             focus: appearance.focus,
             tab_scroll: appearance.tab_scroll,
+            title_opacity: appearance.sidebar.map_or(1.0, sidebar::Look::title_opacity),
         };
         let toolbar_appearance = ToolbarAppearance {
             width: appearance.width,
             history: appearance.history,
-            spinner: appearance.spinner,
-            pointer: toolbar_pointer,
+            loading: appearance.spinner.is_some(),
             address: appearance.address.clone(),
             caret: appearance.caret,
             selection: appearance.selection.clone(),
@@ -2446,42 +2618,45 @@ impl BrowserUi {
             bookmark: appearance.bookmark,
         };
 
-        let previous = self.tab_appearance.as_ref();
-        let previous_active = previous
-            .and_then(|state| state.tabs.get(state.active))
-            .map(|tab| tab.0);
-        let current_active = tabs.get(active).map(|tab| tab.id);
-        let geometry_changed = previous.is_none_or(|state| {
-            state.width != appearance.width || state.tab_scroll != appearance.tab_scroll
-        });
-        let specs = tabs.iter().map(|tab| {
-            let old = previous.and_then(|state| state.tabs.iter().find(|old| old.0 == tab.id));
-            let mut dirty = UiDirty::default();
-            if geometry_changed {
-                dirty = dirty.union(UiDirty::LAYOUT).union(UiDirty::SEMANTICS);
-            }
-            if old.is_none_or(|old| old.1 != tab.title || old.2 != tab.loading)
-                || previous.is_some_and(|state| state.focus != appearance.focus)
-                || previous_active != current_active
-                    && (previous_active == Some(tab.id) || current_active == Some(tab.id))
-                || previous.is_some_and(|state| state.spinner != spinner)
-                    && (tab.loading || old.is_some_and(|old| old.2))
-            {
-                dirty = dirty.union(UiDirty::PAINT).union(UiDirty::SEMANTICS);
-            }
-            NodeSpec::new::<TabRenderNode>()
-                .keyed(WidgetKey::from_u64(tab.id))
-                .changed(dirty)
-        });
-        let tab_nodes = self
-            .tab_runtime
-            .reconcile_children(self.tab_runtime_root, specs);
-        self.tab_runtime_work = tab_nodes
-            .iter()
-            .filter_map(|id| self.tab_runtime.dirty(*id).map(|dirty| (*id, dirty)))
-            .collect();
-
         let tab_changed = self.tab_appearance.as_ref() != Some(&tab_appearance);
+        if tab_changed {
+            let previous = self.tab_appearance.as_ref();
+            let previous_active = previous
+                .and_then(|state| state.tabs.get(state.active))
+                .map(|tab| tab.0);
+            let current_active = tabs.get(active).map(|tab| tab.id);
+            let geometry_changed = previous.is_none_or(|state| {
+                state.width != appearance.width || state.tab_scroll != appearance.tab_scroll
+            });
+            let specs = tabs.iter().map(|tab| {
+                let old = previous.and_then(|state| state.tabs.iter().find(|old| old.0 == tab.id));
+                let mut dirty = UiDirty::default();
+                if geometry_changed {
+                    dirty = dirty.union(UiDirty::LAYOUT).union(UiDirty::SEMANTICS);
+                }
+                if old.is_none_or(|old| old.1 != tab.title || old.2 != tab.loading)
+                    || previous.is_some_and(|state| state.focus != appearance.focus)
+                    || previous_active != current_active
+                        && (previous_active == Some(tab.id) || current_active == Some(tab.id))
+                    || previous.is_some_and(|state| state.spinner != spinner)
+                        && (tab.loading || old.is_some_and(|old| old.2))
+                {
+                    dirty = dirty.union(UiDirty::PAINT).union(UiDirty::SEMANTICS);
+                }
+                NodeSpec::new::<TabRenderNode>()
+                    .keyed(WidgetKey::from_u64(tab.id))
+                    .changed(dirty)
+            });
+            let tab_nodes = self
+                .tab_runtime
+                .reconcile_children(self.tab_runtime_root, specs);
+            self.tab_runtime_work = tab_nodes
+                .iter()
+                .filter_map(|id| self.tab_runtime.dirty(*id).map(|dirty| (*id, dirty)))
+                .collect();
+        } else {
+            self.tab_runtime_work.clear();
+        }
         let tab_semantics_dirty = self
             .tab_runtime_work
             .iter()
@@ -2490,37 +2665,45 @@ impl BrowserUi {
             old.width != toolbar_appearance.width
                 || old.history != toolbar_appearance.history
                 || old.bookmark != toolbar_appearance.bookmark
-                || old.spinner.is_some() != toolbar_appearance.spinner.is_some()
+                || old.loading != toolbar_appearance.loading
                 || old.address != toolbar_appearance.address
                 || old.caret != toolbar_appearance.caret
                 || old.selection != toolbar_appearance.selection
                 || old.focus != toolbar_appearance.focus
         });
-        let toolbar_changed =
-            tab_changed || self.toolbar_appearance.as_ref() != Some(&toolbar_appearance);
-
+        let previous_tab_focus_end = self.tab_focus_end;
         if tab_changed {
-            let previous_tab_focus_end = self.tab_focus_end;
-            self.focus.begin();
+            self.focus.rewrite_from(0);
             let theme = self.theme.clone();
             let focus = self.focus.clone();
             let mut cx = self.cx(text);
-            let child = tab_strip(
-                &theme,
-                &focus,
-                &mut cx,
-                appearance.width,
-                tabs,
-                active,
-                spinner,
-                &Sliding {
-                    scroll: self.tab_scroll,
-                    overflow: &self.tab_overflow,
-                    active_tab: &self.active_tab,
-                    window: &self.tab_window,
-                    places: &self.tab_places,
-                },
-            );
+            let child = if self.sidebar.is_some() {
+                sidebar_header(
+                    &theme,
+                    &focus,
+                    &mut cx,
+                    appearance.width,
+                    tabs.get(active),
+                    tab_appearance.title_opacity,
+                )
+            } else {
+                tab_strip(
+                    &theme,
+                    &focus,
+                    &mut cx,
+                    appearance.width,
+                    tabs,
+                    active,
+                    spinner,
+                    &Sliding {
+                        scroll: self.tab_scroll,
+                        overflow: &self.tab_overflow,
+                        active_tab: &self.active_tab,
+                        window: &self.tab_window,
+                        places: &self.tab_places,
+                    },
+                )
+            };
             self.tab_tree.replace_with_dirty(
                 child,
                 if tab_semantics_dirty {
@@ -2529,13 +2712,17 @@ impl BrowserUi {
                     UiDirty::PAINT
                 },
             );
-            self.tab_focus_end = self.focus.len();
-            toolbar_semantics_dirty |= previous_tab_focus_end != self.tab_focus_end;
-        } else if toolbar_changed {
-            self.focus.truncate(self.tab_focus_end);
+            self.tab_focus_end = self.focus.finish_rewrite();
+        } else if tab_pointer_changed {
+            self.tab_tree.invalidate_paint();
         }
 
+        let tab_focus_shifted = previous_tab_focus_end != self.tab_focus_end;
+        toolbar_semantics_dirty |= tab_focus_shifted;
+        let toolbar_changed =
+            tab_focus_shifted || self.toolbar_appearance.as_ref() != Some(&toolbar_appearance);
         if toolbar_changed {
+            self.focus.truncate(self.tab_focus_end);
             let theme = self.theme.clone();
             let focus = self.focus.clone();
             self.toolbar_tree.replace_with_dirty(
@@ -2547,6 +2734,8 @@ impl BrowserUi {
                 },
             );
             self.toolbar_focus_end = self.focus.len();
+        } else if toolbar_pointer_changed {
+            self.toolbar_tree.invalidate_paint();
         }
 
         // Menu controls are still in the short-lived adapter and are rebuilt
@@ -2571,7 +2760,7 @@ impl BrowserUi {
     }
 
     /// Build the short-lived parent around two persistent migration boundaries.
-    fn build(&self, cx: &mut Cx) -> Child<UiAction> {
+    fn build(&self, cx: &mut Cx, sidebar: Option<Child<UiAction>>) -> Child<UiAction> {
         let theme = self.theme.clone();
         let focus = self.focus.clone();
         // A column with an empty flexible tail rather than an aligner: an
@@ -2596,6 +2785,12 @@ impl BrowserUi {
                 )),
             ],
         ));
+
+        let rows = if let Some(sidebar) = sidebar {
+            Box::new(crate::widget::Overlay::new(vec![rows, sidebar])) as Child<UiAction>
+        } else {
+            rows
+        };
 
         let Some(popup) = self.popup.as_ref() else {
             // A tooltip is not a popup: it takes no focus, catches no press and
@@ -2699,6 +2894,53 @@ impl BrowserUi {
 /// longer shrink — a tab narrower than its own close cross is a tab that cannot
 /// be read or shut — and the strip slides instead, with a chevron at whichever
 /// end still has tabs beyond it. A tab you have opened is a tab you can reach.
+fn sidebar_header(
+    theme: &Theme,
+    focus: &Focus,
+    cx: &mut Cx,
+    width: f64,
+    active: Option<&TabLabel>,
+    opacity: f32,
+) -> Child<UiAction> {
+    let toggle = controls::icon_button(
+        theme,
+        focus,
+        UiAction::ToggleSidebar,
+        true,
+        "Toggle tabs",
+        icon::sidebar,
+    );
+    let title = active.map_or("", |tab| tab.title.as_str());
+    let title = controls::elide(
+        cx,
+        title,
+        (width - 112.0).max(0.0),
+        theme.font_size,
+        Elide::End,
+    );
+    let new = controls::icon_button(theme, focus, UiAction::NewTab, true, "New tab", icon::plus);
+    let mut title_color = theme.ink_dim;
+    title_color.components[3] *= opacity;
+    Box::new(Padding::new(
+        Insets::symmetric(theme.inset, 3.0),
+        Box::new(Stack::row(
+            theme.gap,
+            vec![
+                toggle,
+                Box::new(crate::widget::Flex::new(
+                    1.0,
+                    Box::new(Align::centre(Box::new(Label::new(
+                        title,
+                        theme.font_size,
+                        title_color,
+                    )))),
+                )),
+                new,
+            ],
+        )),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tab_strip(
     theme: &Theme,
@@ -2751,7 +2993,16 @@ fn tab_strip(
     // builds and only those.
     places.borrow_mut().clear();
     for (index, label) in tabs.iter().enumerate() {
-        let one = tab(theme, focus, cx, label, index == active, each, spinner);
+        let one = tab(
+            theme,
+            focus,
+            cx,
+            label,
+            index == active,
+            each,
+            spinner,
+            None,
+        );
         // Every tab reports where it landed, which is what a drag reads to ask
         // which tab the pointer is over.
         let one: Child<UiAction> = Box::new(crate::widget::Track::new(
@@ -3206,6 +3457,7 @@ fn separator(theme: &Theme) -> Child<UiAction> {
 }
 
 /// One tab: a mark, a title, and a cross.
+#[allow(clippy::too_many_arguments)]
 fn tab(
     theme: &Theme,
     focus: &Focus,
@@ -3214,17 +3466,34 @@ fn tab(
     active: bool,
     width: f64,
     spinner: Option<f32>,
+    sidebar: Option<(f32, f32)>,
 ) -> Child<UiAction> {
     // The tab itself before the cross inside it, so Tab reaches a tab and then
     // the way to close it, which is the order they are read in.
     let id = focus.claim(true);
-    let face = if active { theme.raised } else { Theme::CLEAR };
+    let face = if let Some((selection, hover)) = sidebar {
+        let (mut color, alpha) = if selection > hover {
+            (theme.selection, selection)
+        } else {
+            (theme.hover, hover)
+        };
+        color.components[3] *= alpha;
+        color
+    } else if active {
+        theme.raised
+    } else {
+        Theme::CLEAR
+    };
     let ink = if active { theme.ink } else { theme.ink_dim };
 
     // A loading tab turns where a still one has a dot, so the strip says which
     // of several tabs is the one still working.
     let phase = spinner.filter(|_| label.loading);
-    let mark_ink = if label.loading { theme.accent } else { ink };
+    let mark_ink = if label.loading || active && sidebar.is_some() {
+        theme.accent
+    } else {
+        ink
+    };
     let mark = Box::new(Align::centre(Box::new(Painted::new(
         14.0,
         14.0,
@@ -3270,13 +3539,19 @@ fn tab(
         face,
         // The two bottom corners are square so the active tab runs into the
         // toolbar beneath it rather than sitting on it.
-        (theme.radius_tab, theme.radius_tab, 0.0, 0.0),
+        if sidebar.is_some() {
+            (theme.radius, theme.radius, theme.radius, theme.radius)
+        } else {
+            (theme.radius_tab, theme.radius_tab, 0.0, 0.0)
+        },
         Box::new(Padding::new(
             Insets::symmetric(theme.gap * 1.5, 0.0),
             Box::new(row),
         )),
     );
-    if !active {
+    if sidebar.is_some() {
+        background = background.on_press(theme.press);
+    } else if !active {
         background = background.on_hover(theme.hover);
     }
 
@@ -3508,6 +3783,33 @@ mod tests {
                 loading: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn drawer_tabs_use_the_visible_geometry_and_leave_chrome_cached_when_hidden() {
+        let mut text = TextEngine::new();
+        let mut ui = BrowserUi::new();
+        ui.enable_sidebar(true);
+        let labels = labels(3);
+        let first = ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
+        let row = ui
+            .describe()
+            .into_iter()
+            .find(|node| node.label == "Tab 1")
+            .unwrap()
+            .rect;
+        let point = (row.x + row.width / 2.0, row.y + row.height / 2.0);
+        assert!(row.y > UI_HEIGHT);
+        assert_eq!(
+            ui.action_at(point.0, point.1, &mut text),
+            Some(UiAction::SelectTabId(2))
+        );
+
+        assert!(ui.dismiss_sidebar());
+        let hidden = ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
+        assert_eq!(ui.sidebar_frame().unwrap().0, Rect::ZERO);
+        assert_eq!(ui.action_at(point.0, point.1, &mut text), None);
+        assert!(std::sync::Arc::ptr_eq(&first, &hidden));
     }
 
     /// Draw one frame, which is what gives the interface the geometry every
@@ -3871,6 +4173,24 @@ mod tests {
             toolbar_semantics,
             "paint-only hover rebuilt toolbar semantics"
         );
+    }
+
+    #[test]
+    fn switching_tabs_keeps_the_toolbar_and_its_focus_order_when_inputs_match() {
+        let mut text = TextEngine::new();
+        let mut ui = BrowserUi::new();
+        let tabs = labels(2);
+        frame_with_labels(&mut ui, &mut text, 1000.0, 800.0, &tabs, 0);
+        let toolbar_builds = ui.toolbar_builds();
+        let tab_builds = ui.tab_builds();
+        let address = ui.focus.first_text().unwrap();
+        let next = ui.focus.next(Some(address));
+
+        frame_with_labels(&mut ui, &mut text, 1000.0, 800.0, &tabs, 1);
+        assert_eq!(ui.tab_builds(), tab_builds + 1);
+        assert_eq!(ui.toolbar_builds(), toolbar_builds);
+        assert_eq!(ui.focus.first_text(), Some(address));
+        assert_eq!(ui.focus.next(Some(address)), next);
     }
 
     #[test]

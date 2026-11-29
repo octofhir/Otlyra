@@ -797,6 +797,9 @@ fn run_content_window(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     STARTUP_TRACE.mark("browser_ready");
+    if !cli.no_interface {
+        window.use_sidebar_tabs();
+    }
     window.set_clipboard(Box::new(otlyra_app::clipboard::System::new()));
     let result = run_window(window_config(cli), &mut window);
     window.shutdown()?;

@@ -11,10 +11,11 @@
 //! The shape is the same one the toolbar uses. [`Settings`] is the state;
 //! [`Action`] is what the surface reports; [`Settings::apply`] is the only thing
 //! that changes state, so every possible change is one match arm long. The tree
-//! is rebuilt from the state each frame and kept only so the next press lands on
-//! what was drawn.
+//! is built from the settings and retained so the next press lands on what was
+//! drawn.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use otlyra_gfx::DisplayList;
 use otlyra_platform::{Key, Modifiers};
@@ -605,12 +606,21 @@ impl Settings {
 }
 
 /// Everything the settings' appearance is a function of.
-#[derive(Clone, PartialEq)]
 struct Drawn {
     rect: Rect,
     settings: Settings,
     pointer: (f64, f64),
     pointer_down: bool,
+    hover: Vec<Rect>,
+    list: Arc<DisplayList>,
+}
+
+impl Drawn {
+    fn hover_changed(&self, pointer: (f64, f64)) -> bool {
+        self.hover.iter().any(|rect| {
+            rect.contains(self.pointer.0, self.pointer.1) != rect.contains(pointer.0, pointer.1)
+        })
+    }
 }
 
 /// A settings surface that has been drawn, and can therefore be pressed.
@@ -643,7 +653,7 @@ pub struct SettingsSurface {
     /// on everything it draws from would draw the same list, so it does not
     /// build one. This page is a scrolling column of cards, and rebuilding it
     /// every frame shapes every label on it again.
-    cache: Option<(Drawn, DisplayList)>,
+    cache: Option<Drawn>,
     builds: u64,
     root: Option<Child<Action>>,
 }
@@ -736,6 +746,14 @@ impl SettingsSurface {
             return Action::None;
         }
         self.deliver(&Event::PointerMoved)
+    }
+
+    /// Whether motion changed a highlight or a drag changed a setting.
+    pub(crate) fn pointer_needs_frame(&self) -> bool {
+        self.cache.as_ref().is_some_and(|built| {
+            built.hover_changed(self.pointer)
+                || self.pointer_down && built.settings != self.settings
+        })
     }
 
     /// Press at the last reported position, `clicks` deep into a run of them.
@@ -878,12 +896,10 @@ impl SettingsSurface {
     /// The surface knows where it drew things; this is how anything else asks,
     /// rather than working the geometry out a second time and drifting from it.
     pub fn action_at(&mut self, x: f64, y: f64) -> Action {
-        let (pointer, down) = (self.pointer, self.pointer_down);
+        let pointer = self.pointer;
         self.pointer = (x, y);
-        self.pointer_down = true;
-        let action = self.offer(&Event::PointerPressed);
+        let action = self.offer(&Event::PointerHit);
         self.pointer = pointer;
-        self.pointer_down = down;
         action
     }
 
@@ -925,19 +941,18 @@ impl SettingsSurface {
     /// is asked about are the window's. Placing it anywhere else would mean
     /// translating every press on the way in.
     pub fn build_display_list(&mut self, rect: Rect, text: &mut TextEngine, out: &mut DisplayList) {
+        out.append(&self.display_list(rect, text));
+    }
+
+    pub(crate) fn display_list(&mut self, rect: Rect, text: &mut TextEngine) -> Arc<DisplayList> {
         self.engine.get_or_insert_with(|| text.fork());
-        let appearance = Drawn {
-            rect,
-            settings: self.settings.clone(),
-            pointer: self.pointer,
-            pointer_down: self.pointer_down,
-        };
-        if let Some((built, list)) = &self.cache
-            && *built == appearance
-            && self.root.is_some()
+        if let Some(built) = &self.cache
+            && built.rect == rect
+            && built.settings == self.settings
+            && built.pointer_down == self.pointer_down
+            && !built.hover_changed(self.pointer)
         {
-            out.append(list);
-            return;
+            return Arc::clone(&built.list);
         }
 
         self.builds += 1;
@@ -953,6 +968,7 @@ impl SettingsSurface {
         cx.press_origin = self.press_origin;
         cx.focus = self.settings.focus;
         cx.theme = theme.clone();
+        cx.paint_hover = Some(Vec::new());
 
         // The order is rebuilt exactly when the tree is, so a frame served from
         // the cache keeps the order that belongs to the tree still standing.
@@ -969,9 +985,19 @@ impl SettingsSurface {
         );
 
         self.root = Some(root);
-        self.cache = Some((appearance, built));
-        let (_, built) = self.cache.as_ref().expect("just stored");
-        out.append(built);
+        let list = Arc::new(built);
+        self.cache = Some(Drawn {
+            rect,
+            settings: self.settings.clone(),
+            pointer: self.pointer,
+            pointer_down: self.pointer_down,
+            hover: cx
+                .paint_hover
+                .take()
+                .expect("settings tracked hover regions"),
+            list: Arc::clone(&list),
+        });
+        list
     }
 
     /// How many display lists this surface has built rather than reused.
@@ -1096,6 +1122,38 @@ mod tests {
         surface.settings.apply(Action::ToggleImages);
         frame(&mut surface);
         assert_eq!(surface.builds(), 2);
+    }
+
+    #[test]
+    fn pointer_motion_only_rebuilds_when_a_highlight_changes() {
+        let mut surface = SettingsSurface::new();
+        let mut text = TextEngine::new();
+        let rect = Rect::new(0.0, 0.0, 900.0, 1000.0);
+        let first = surface.display_list(rect, &mut text);
+        surface.pointer_moved(1.0, 1.0);
+        assert!(!surface.pointer_needs_frame());
+        assert!(Arc::ptr_eq(&first, &surface.display_list(rect, &mut text)));
+
+        let done = surface
+            .describe()
+            .into_iter()
+            .find(|node| node.label == "Done")
+            .unwrap()
+            .rect;
+        let x = done.x + done.width / 2.0;
+        let y = done.y + done.height / 2.0;
+        surface.pointer_moved(x, y);
+        assert!(surface.pointer_needs_frame());
+        let hovered = surface.display_list(rect, &mut text);
+        assert!(!Arc::ptr_eq(&first, &hovered));
+
+        surface.pointer_moved(x + 1.0, y);
+        assert!(!surface.pointer_needs_frame());
+        assert!(Arc::ptr_eq(
+            &hovered,
+            &surface.display_list(rect, &mut text)
+        ));
+        assert_eq!(surface.pointer_pressed(1), Action::Close);
     }
 
     #[test]

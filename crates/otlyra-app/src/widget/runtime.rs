@@ -88,6 +88,11 @@ impl<A: 'static> Retained<A> {
         }
     }
 
+    /// Repaint from the current drawing context while keeping placed geometry.
+    pub(crate) fn invalidate_paint(&self) {
+        self.state.borrow_mut().display_list = None;
+    }
+
     /// A cheap widget proxy that can be put into each short-lived parent tree.
     pub fn widget(&self) -> Child<A> {
         Box::new(RetainedProxy {

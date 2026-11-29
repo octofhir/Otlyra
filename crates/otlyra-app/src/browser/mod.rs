@@ -169,6 +169,7 @@ pub struct Browser {
     /// that resulted. Lets an unchanged page skip re-scaling: while the page
     /// hands back the same `Arc` and the scale holds, the device list is reused.
     page_device: Option<Scaled>,
+    settings_device: Option<Scaled>,
     /// Until when the window counts as being resized: a resize and then quiet
     /// for [`frame::RESIZE_SETTLE`]. While it is, a page whose layout is slow is
     /// shown as it was laid out last rather than laid out again at every step.
@@ -301,6 +302,7 @@ impl Browser {
             theme: crate::widget::theme::Theme::light(),
             accessibility_dirty: true,
             page_device: None,
+            settings_device: None,
             resizing_until: None,
             chrome_device: None,
             inspector_device: None,

@@ -6,7 +6,9 @@
 //! function draws into a square and centres itself in whatever rectangle it is
 //! given, so a mark can be dropped into a control of any size.
 
-use otlyra_gfx::kurbo::{Affine, Arc, BezPath, Cap, Circle, Join, Point, Shape, Stroke};
+use otlyra_gfx::kurbo::{
+    Affine, Arc, BezPath, Cap, Circle, Join, Point, RoundedRect, Shape, Stroke,
+};
 use otlyra_gfx::peniko::{Brush, Color, Fill};
 use otlyra_gfx::{DisplayItem, DisplayList};
 
@@ -47,6 +49,19 @@ fn stroke(list: &mut DisplayList, path: BezPath, color: Color, width: f64) {
         brush_transform: None,
         shape: path,
     });
+}
+
+/// A window with a tab panel on its left.
+pub fn sidebar(list: &mut DisplayList, rect: Rect, color: Color) {
+    let (center, r) = centre(rect, 0.32);
+    let x0 = center.x - r;
+    let x1 = center.x + r;
+    let y0 = center.y - r * 0.75;
+    let y1 = center.y + r * 0.75;
+    let mut path = RoundedRect::new(x0, y0, x1, y1, 2.0).to_path(0.1);
+    path.move_to((x0 + r * 0.7, y0));
+    path.line_to((x0 + r * 0.7, y1));
+    stroke(list, path, color, 1.4);
 }
 
 /// A filled path.

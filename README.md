@@ -83,6 +83,9 @@ what drives the image tests in CI.
 
 Command/Control+Shift+T reopens a closed tab with its back/forward history and
 scroll position; up to 25 closed tabs are kept during the current run.
+The native window shows tabs in a drawer on the left. Toggle it from the top
+bar or press Command/Control+Shift+S. When hidden, it peeks out at the left edge
+of the page. Clicking back into the page dismisses it.
 Control+Tab and Control+Shift+Tab cycle tabs, Command/Control+1–8 select one by
 position, and 9 selects the last. Option/Alt+Enter opens an address-bar entry in
 a new tab. Window → Duplicate Tab opens an independent copy beside the current
@@ -187,6 +190,13 @@ just ci        # fmt, clippy, test, deny, audit, screenshot
 just metrics   # cold build time, binary size, package count
 just bundle    # a macOS .app you can drag to /Applications
 ```
+
+`just bundle` and `cargo run` use the same macOS signing identity and the
+`com.octofhir.otlyra` identifier. They prefer Developer ID Application, then
+Apple Development, then the local identity created by `just sign`. Set
+`OTLYRA_CODESIGN_IDENTITY` to a certificate name or fingerprint to choose a
+specific identity. After switching from an older signature, macOS may ask for
+keychain access once. Choose **Always Allow** for subsequent builds.
 
 `docs/interface.md` holds what binds a change to the interface and the inspector;
 `docs/skia-wgpu-interop.md` records how Skia draws into the presenter's GPU
