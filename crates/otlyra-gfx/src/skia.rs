@@ -8,6 +8,8 @@
 use kurbo::{Affine, PathEl, Rect, Stroke};
 use peniko::{BlendMode, BrushRef, Color, Fill, FontData, ImageBrushRef};
 use skia_safe as sk;
+use skia_safe::QuickReject;
+use smallvec::SmallVec;
 
 use crate::paint_target::{Glyph, PaintShape, PaintTarget};
 
@@ -1336,12 +1338,15 @@ impl PaintTarget for SkiaPainter {
                 Fill::EvenOdd => sk::PathFillType::EvenOdd,
             },
         );
-        let mut paint = to_skia_paint(brush, brush_transform);
-        paint.set_style(sk::paint::Style::Fill);
-
         let canvas = self.canvas();
         canvas.save();
         canvas.concat(&matrix);
+        if matches!(brush, BrushRef::Image(_)) && canvas.quick_reject(&path) {
+            canvas.restore();
+            return;
+        }
+        let mut paint = to_skia_paint(brush, brush_transform);
+        paint.set_style(sk::paint::Style::Fill);
         canvas.draw_path(&path, &paint);
         canvas.restore();
     }
@@ -1437,9 +1442,12 @@ impl PaintTarget for SkiaPainter {
     ) {
         // Drain the iterator before any early return: the caller's contract is that
         // it is consumed exactly once.
-        let (ids, positions): (Vec<sk::GlyphId>, Vec<sk::Point>) = glyphs
-            .map(|glyph| (glyph.id as sk::GlyphId, sk::Point::new(glyph.x, glyph.y)))
-            .unzip();
+        let mut ids = SmallVec::<[sk::GlyphId; 32]>::new();
+        let mut positions = SmallVec::<[sk::Point; 32]>::new();
+        for glyph in glyphs {
+            ids.push(glyph.id as sk::GlyphId);
+            positions.push(sk::Point::new(glyph.x, glyph.y));
+        }
 
         if ids.is_empty() {
             return;
@@ -1482,19 +1490,11 @@ impl PaintTarget for SkiaPainter {
         // second device pixel on a screen that has two of them per pixel.
         let matrix = canvas.local_to_device_as_3x3();
         let (scale, offset) = (matrix.scale_y(), matrix.translate_y());
-        let positions: Vec<sk::Point> = if scale.abs() > f32::EPSILON {
-            positions
-                .into_iter()
-                .map(|point| {
-                    sk::Point::new(
-                        point.x,
-                        ((point.y * scale + offset).round() - offset) / scale,
-                    )
-                })
-                .collect()
-        } else {
-            positions
-        };
+        if scale.abs() > f32::EPSILON {
+            for point in &mut positions {
+                point.y = ((point.y * scale + offset).round() - offset) / scale;
+            }
+        }
 
         canvas.draw_glyphs_at(
             &ids,
@@ -1507,16 +1507,6 @@ impl PaintTarget for SkiaPainter {
     }
 
     fn draw_image(&mut self, image: ImageBrushRef<'_>, transform: Affine, clip_rect: Option<Rect>) {
-        let Some(sk_image) = to_skia_image(image.image) else {
-            return;
-        };
-
-        let mut paint = sk::Paint::default();
-        paint.set_anti_alias(true);
-        paint.set_alpha_f(image.sampler.alpha);
-
-        let sampling = to_skia_sampling(image.sampler.quality);
-
         let canvas = self.canvas();
         canvas.save();
         canvas.concat(&to_skia_matrix(transform));
@@ -1532,6 +1522,21 @@ impl PaintTarget for SkiaPainter {
                 true,
             );
         }
+        let bounds = sk::Rect::from_wh(image.image.width as f32, image.image.height as f32);
+        // A scroll repaint often clips to a narrow strip. Check before copying
+        // any decoded pixels into Skia's image storage.
+        if canvas.quick_reject(&bounds) {
+            canvas.restore();
+            return;
+        }
+        let Some(sk_image) = to_skia_image(image.image) else {
+            canvas.restore();
+            return;
+        };
+        let mut paint = sk::Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_alpha_f(image.sampler.alpha);
+        let sampling = to_skia_sampling(image.sampler.quality);
         canvas.draw_image_with_sampling_options(&sk_image, (0.0, 0.0), sampling, Some(&paint));
         canvas.restore();
     }
