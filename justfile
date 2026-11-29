@@ -15,13 +15,9 @@ ci: fmt-check lint test deny audit screenshot
 
 # Open the browser window.
 #
-# Built, signed and then run, rather than through `cargo run`. The signing is
-# what stops the keychain asking about the cookie key on every rebuild — see
-# `just sign` for why an unsigned binary is a new application every time.
+# Cargo's runner reapplies the signature after a rebuild.
 run *ARGS:
-    cargo build
-    @just sign
-    ./target/debug/otlyra {{ARGS}}
+    cargo run -- {{ARGS}}
 
 # Render one frame to a PNG and exit. Needs no display server.
 screenshot path=(screenshot_dir / "otlyra.png") width="1024" height="768" scale="2.0":
@@ -191,23 +187,33 @@ notice:
 install-tools:
     cargo install cargo-deny cargo-audit cargo-about
 
-# Build a macOS .app bundle. `cargo run` already sets the Dock icon at runtime;
-# this is for a bundle you can drag to /Applications, which also gets the Finder
-# icon, the real app name in the menu bar and file-type associations.
-bundle: release
+# Build and sign a macOS .app bundle with the configured identity.
+bundle:
     #!/usr/bin/env bash
     set -euo pipefail
-    app="target/Otlyra.app"
-    rm -rf "$app"
+    source tools/macos-signing.sh
+    if identity=$(otlyra_signing_identity); then
+      :
+    elif [[ $? == 1 ]]; then
+      echo 'otlyra: install an Apple signing identity or run `just sign` before bundling' >&2
+      exit 1
+    else
+      exit 2
+    fi
+    cargo build --release -p otlyra-app
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    work=$(mktemp -d "$target_dir/.otlyra-bundle.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    app="$work/Otlyra.app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp target/release/otlyra "$app/Contents/MacOS/otlyra"
+    cp "$target_dir/release/otlyra" "$app/Contents/MacOS/otlyra"
     cp assets/macos/Info.plist "$app/Contents/Info.plist"
 
     # From the thousand-and-twenty-four source, which carries the margin the
     # platform's own icon grid leaves: the artwork is eight hundred and
     # twenty-four of it, so this icon sits the same size in the Dock as every
     # other one rather than a quarter larger than its neighbours.
-    iconset="$(mktemp -d)/AppIcon.iconset"
+    iconset="$work/AppIcon.iconset"
     mkdir -p "$iconset"
     for size in 16 32 128 256 512; do
       sips -z $size $size assets/logo/icon-1024.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
@@ -216,8 +222,12 @@ bundle: release
     done
     iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
-    echo "built $app"
-    echo "run it with: open $app"
+    otlyra_sign "$identity" "$app"
+    codesign --verify --strict "$app"
+    destination="$target_dir/Otlyra.app"
+    rm -rf "$destination"
+    mv "$app" "$destination"
+    echo "signed $destination"
 
 # Stop the keychain asking about the cookie key on every rebuild.
 #
@@ -228,9 +238,7 @@ bundle: release
 # once because it is signed once, with an identity that does not change when the
 # bytes inside it do.
 #
-# This makes such an identity, once, and signs the built binaries with it. The
-# next run asks one last time; answer *Always Allow* and it is answered for good,
-# because the identity stays the same across every rebuild after it.
+# Reuse an installed Apple identity, or create a local identity on explicit request.
 #
 # `just run` does this for you, and `tools/sign-and-run.sh` — wired in as cargo's
 # `runner` — does it for every `cargo run`, because the build cargo does first
@@ -239,23 +247,22 @@ bundle: release
 sign:
     #!/usr/bin/env bash
     set -euo pipefail
-    identity="Otlyra Development"
+    source tools/macos-signing.sh
 
     # An *identity*, not a certificate: a certificate with no private key beside
     # it looks like success and then fails at `codesign` with nothing to sign
     # with. That is also exactly what a half-finished import leaves behind, so
     # asking the narrower question is what makes this recipe safe to run twice.
-    if ! security find-identity -v -p codesigning | grep -q "$identity"; then
+    if identity=$(otlyra_signing_identity); then
+      :
+    elif [[ $? == 1 ]]; then
+      identity="Otlyra Development"
       echo "making a code-signing identity called \"$identity\""
-      # Anything left from an import that did not finish. Left behind, the
-      # certificate would answer for an identity that cannot sign.
-      while security find-certificate -c "$identity" >/dev/null 2>&1; do
-        security delete-certificate -c "$identity" >/dev/null 2>&1 || break
-      done
       # Self-signed, in the login keychain. Nothing trusts it but this machine,
       # which is the whole of what is wanted here: an identity that is *stable*,
       # not one that is authoritative.
       work="$(mktemp -d)"
+      trap 'rm -rf "$work"' EXIT
       {
         printf '[req]\ndistinguished_name=name\nprompt=no\nx509_extensions=codesign\n'
         printf '[name]\nCN=%s\n' "$identity"
@@ -275,17 +282,19 @@ sign:
         -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg SHA1
       security import "$work/identity.p12" -k ~/Library/Keychains/login.keychain-db \
         -P otlyra -T /usr/bin/codesign
-      rm -rf "$work"
       echo "made it. The next run asks once more; choose Always Allow."
+    else
+      exit 2
     fi
 
     signed=0
-    for binary in target/debug/otlyra target/release/otlyra; do
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    for binary in "$target_dir/debug/otlyra" "$target_dir/release/otlyra"; do
       if [ -f "$binary" ]; then
         # One identifier, whatever the binary: it is what the keychain's access
         # list is written against, and a debug and a release build that disagreed
         # about it would be two applications again.
-        codesign --force --sign "$identity" --identifier io.octofhir.otlyra "$binary"
+        otlyra_sign "$identity" "$binary"
         echo "signed $binary"
         signed=$((signed + 1))
       fi

@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>Otlyra</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.octofhir.otlyra</string>
+	<string>com.octofhir.otlyra</string>
 	<key>CFBundleExecutable</key>
 	<string>otlyra</string>
 	<key>CFBundleIconFile</key>
