@@ -191,6 +191,21 @@ fn ready(window: &mut WindowBrowser) {
     });
 }
 
+#[test]
+fn a_page_pointer_move_reuses_the_published_tab_metadata() {
+    let viewport = Viewport::new(900, 640, 1.0);
+    let mut window = window(viewport, "https://page.example/");
+    ready(&mut window);
+    let tabs = Arc::clone(&window.tabs);
+    let labels = Arc::clone(&window.labels);
+    window.on_event(PlatformEvent::PointerMoved { x: 400.0, y: 400.0 });
+    let sent = window.serial;
+    assert!(sent > window.snapshot.serial);
+    wait(&mut window, |window| window.snapshot.serial >= sent);
+    assert!(Arc::ptr_eq(&tabs, &window.tabs));
+    assert!(Arc::ptr_eq(&labels, &window.labels));
+}
+
 fn key(window: &mut WindowBrowser, character: char) {
     window.on_event(PlatformEvent::KeyPressed {
         key: Key::Character(character),

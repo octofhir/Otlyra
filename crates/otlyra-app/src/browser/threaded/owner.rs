@@ -128,27 +128,33 @@ impl Snapshot {
             );
             cache.revision = Some(revision);
         }
+        if cache.tabs.len() != browser.tabs.len()
+            || !cache
+                .tabs
+                .iter()
+                .zip(&browser.tabs)
+                .all(|(previous, tab)| previous.matches(tab, browser.world.loading(tab.id)))
+        {
+            cache.tabs = Arc::new(
+                browser
+                    .tabs
+                    .iter()
+                    .map(|tab| WindowTab::from_tab(tab, browser.world.loading(tab.id)))
+                    .collect(),
+            );
+            if !labels_match(&cache.labels, &cache.tabs) {
+                cache.labels = tab_labels(&cache.tabs);
+            }
+        }
         Self {
             scene,
             full_damage: false,
             metadata: Arc::new(SnapshotMetadata {
                 serial,
-                tabs: browser
-                    .tabs
-                    .iter()
-                    .map(|tab| WindowTab::from_tab(tab, browser.world.loading(tab.id)))
-                    .collect(),
+                tabs: Arc::clone(&cache.tabs),
                 active: browser.active,
                 window_visible: browser.window_visible,
-                labels: browser
-                    .tabs
-                    .iter()
-                    .map(|tab| TabLabel {
-                        id: tab.id.0,
-                        title: tab.title.clone(),
-                        loading: browser.world.loading(tab.id),
-                    })
-                    .collect(),
+                labels: Arc::clone(&cache.labels),
                 viewport,
                 cursor: browser.cursor,
                 chrome_focused: browser.keyboard_surface == SURFACE_CHROME,
@@ -214,6 +220,8 @@ impl SnapshotMetadata {
 
 struct MetadataCache {
     tab: Option<(TabId, ContentContext)>,
+    tabs: Arc<Vec<WindowTab>>,
+    labels: Arc<[TabLabel]>,
     document: Arc<accesskit::TreeUpdate>,
     revision: Option<(u64, u64)>,
     suggestions: Arc<Vec<Suggestion>>,
@@ -249,6 +257,8 @@ pub(super) fn content_loop(
     let mut serial = 0;
     let mut cache = MetadataCache {
         tab: None,
+        tabs: Arc::default(),
+        labels: Arc::default(),
         document: Arc::new(crate::a11y::empty_tree("")),
         revision: None,
         suggestions: Arc::new(Vec::new()),

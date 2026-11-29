@@ -66,6 +66,18 @@ impl WindowTab {
             forward: tab.can_go_forward(),
         }
     }
+
+    fn matches(&self, tab: &Tab, loading: bool) -> bool {
+        self.id == tab.id
+            && self.url == tab.url
+            && self.title == tab.title
+            && self.error == tab.error
+            && self.system == tab.system
+            && self.navigation == tab.navigation
+            && self.loading == loading
+            && self.back == tab.can_go_back()
+            && self.forward == tab.can_go_forward()
+    }
     /// Whether the owner has a previous history entry.
     pub fn can_go_back(&self) -> bool {
         self.back
@@ -74,6 +86,23 @@ impl WindowTab {
     pub fn can_go_forward(&self) -> bool {
         self.forward
     }
+}
+
+fn tab_labels(tabs: &[WindowTab]) -> Arc<[TabLabel]> {
+    tabs.iter()
+        .map(|tab| TabLabel {
+            id: tab.id.0,
+            title: tab.title.clone(),
+            loading: tab.loading,
+        })
+        .collect()
+}
+
+fn labels_match(labels: &[TabLabel], tabs: &[WindowTab]) -> bool {
+    labels.len() == tabs.len()
+        && labels.iter().zip(tabs).all(|(label, tab)| {
+            label.id == tab.id.0 && label.title == tab.title && label.loading == tab.loading
+        })
 }
 
 pub(super) enum NativeRequest {
@@ -104,14 +133,15 @@ enum Intent {
 }
 
 impl Intent {
-    fn project(&self, tabs: &mut Vec<WindowTab>, active: &mut usize) {
+    fn project(&self, tabs: &mut Arc<Vec<WindowTab>>, active: &mut usize) {
         match self {
             Self::Open(tab) => {
-                tabs.push(WindowTab::from_tab(tab, false));
+                Arc::make_mut(tabs).push(WindowTab::from_tab(tab, false));
                 *active = tabs.len() - 1;
             }
             Self::Close(id, replacement) => {
                 if let Some(index) = tabs.iter().position(|tab| tab.id == *id) {
+                    let tabs = Arc::make_mut(tabs);
                     tabs.remove(index);
                     if let Some(tab) = replacement {
                         tabs.push(WindowTab::from_tab(tab, false));
@@ -130,6 +160,7 @@ impl Intent {
             Self::Move(id, to) => {
                 let selected = tabs.get(*active).map(|tab| tab.id);
                 if let Some(from) = tabs.iter().position(|tab| tab.id == *id) {
+                    let tabs = Arc::make_mut(tabs);
                     let tab = tabs.remove(from);
                     tabs.insert((*to).min(tabs.len()), tab);
                     *active = tabs
@@ -255,10 +286,10 @@ impl std::ops::Deref for Snapshot {
 
 struct SnapshotMetadata {
     serial: u64,
-    tabs: Vec<WindowTab>,
+    tabs: Arc<Vec<WindowTab>>,
     active: usize,
     window_visible: bool,
-    labels: Vec<TabLabel>,
+    labels: Arc<[TabLabel]>,
     viewport: Viewport,
     cursor: Cursor,
     chrome_focused: bool,
@@ -305,7 +336,8 @@ pub struct WindowBrowser {
     native: mpsc::Receiver<NativeRequest>,
     mailbox: Arc<Mutex<Mailbox>>,
     snapshot: Snapshot,
-    tabs: Vec<WindowTab>,
+    tabs: Arc<Vec<WindowTab>>,
+    labels: Arc<[TabLabel]>,
     active: usize,
     pending: VecDeque<(u64, Intent)>,
     serial: u64,
@@ -332,7 +364,6 @@ pub struct WindowBrowser {
     invalidated: HashMap<TabId, u64>,
     accessibility_dirty: bool,
     accessibility_tree: crate::a11y::WindowTree,
-    chrome_description: Vec<Described>,
     chrome_description_builds: Option<u64>,
     placeholder_document: Option<(TabId, Option<u64>, String, Arc<accesskit::TreeUpdate>)>,
     visible_dirty: bool,
@@ -494,6 +525,8 @@ impl WindowBrowser {
             })?;
         let (tabs, active, mark, window_visible, chrome) =
             initial.recv().map_err(std::io::Error::other)?;
+        let tabs = Arc::new(tabs);
+        let labels = tab_labels(&tabs);
         let mut ui = BrowserUi::new();
         ui.set_theme(chrome.theme.clone());
         ui.zoom = chrome.zoom;
@@ -507,10 +540,10 @@ impl WindowBrowser {
             full_damage: false,
             metadata: Arc::new(SnapshotMetadata {
                 serial: 0,
-                tabs: tabs.clone(),
+                tabs: Arc::clone(&tabs),
                 active,
                 window_visible,
-                labels: Vec::new(),
+                labels: Arc::default(),
                 viewport,
                 cursor: Cursor::Default,
                 chrome_focused: tabs[active].url.is_empty(),
@@ -546,6 +579,7 @@ impl WindowBrowser {
             content_chrome: snapshot.content_chrome,
             snapshot,
             tabs,
+            labels,
             active,
             pending: VecDeque::new(),
             serial: 0,
@@ -570,7 +604,6 @@ impl WindowBrowser {
             invalidated: HashMap::new(),
             accessibility_dirty: true,
             accessibility_tree: Default::default(),
-            chrome_description: Vec::new(),
             chrome_description_builds: None,
             placeholder_document: None,
             visible_dirty: true,
@@ -749,6 +782,9 @@ impl WindowBrowser {
         let old_active = self.tabs[self.active].id;
         if let Some(intent) = &intent {
             intent.project(&mut self.tabs, &mut self.active);
+            if !labels_match(&self.labels, &self.tabs) {
+                self.labels = tab_labels(&self.tabs);
+            }
             if old_active != self.tabs[self.active].id {
                 self.ui.dismiss_popup();
                 self.ui.close_find();
@@ -825,15 +861,8 @@ impl WindowBrowser {
             let tab = snapshot.tabs[snapshot.active].id;
             self.visible_dirty |= self.snapshot.theme != snapshot.theme
                 || self.snapshot.active != snapshot.active
-                || !self
-                    .snapshot
-                    .labels
-                    .iter()
-                    .map(|tab| (tab.id, &tab.title, tab.loading))
-                    .eq(snapshot
-                        .labels
-                        .iter()
-                        .map(|tab| (tab.id, &tab.title, tab.loading)))
+                || self.snapshot.labels != snapshot.labels
+                || self.snapshot.tabs[self.snapshot.active] != snapshot.tabs[snapshot.active]
                 || !Arc::ptr_eq(&self.snapshot.document, &snapshot.document)
                 || self.snapshot.zoom != snapshot.zoom
                 || self.snapshot.bookmark != snapshot.bookmark
@@ -862,11 +891,22 @@ impl WindowBrowser {
                 self.scene_device.retain(|(id, _), _| *id != tab);
                 self.scenes.insert(tab, (snapshot.viewport, scene));
             }
+            let pending_before = self.pending.len();
             self.pending.retain(|(serial, _)| *serial > snapshot.serial);
-            self.tabs = snapshot.tabs.clone();
-            self.active = snapshot.active;
-            for (_, intent) in &self.pending {
-                intent.project(&mut self.tabs, &mut self.active);
+            if !Arc::ptr_eq(&self.snapshot.tabs, &snapshot.tabs)
+                || self.snapshot.active != snapshot.active
+                || pending_before != self.pending.len()
+            {
+                self.tabs = Arc::clone(&snapshot.tabs);
+                self.active = snapshot.active;
+                for (_, intent) in &self.pending {
+                    intent.project(&mut self.tabs, &mut self.active);
+                }
+                if Arc::ptr_eq(&self.tabs, &snapshot.tabs) {
+                    self.labels = Arc::clone(&snapshot.labels);
+                } else if !labels_match(&self.labels, &self.tabs) {
+                    self.labels = tab_labels(&self.tabs);
+                }
             }
             self.scenes
                 .retain(|id, _| self.tabs.iter().any(|tab| tab.id == *id));
@@ -891,7 +931,12 @@ impl WindowBrowser {
                     self.ui.blur();
                 }
                 if !self.ui.address_focused() && !self.ui.address_wants_keyboard() {
-                    self.ui.address.set_text(self.tabs[self.active].url.clone());
+                    let url = &self.tabs[self.active].url;
+                    if self.ui.address.text() == url {
+                        self.ui.address.move_end(false);
+                    } else {
+                        self.ui.address.set_text(url.clone());
+                    }
                 }
                 match &snapshot.find {
                     Some(query) if !self.ui.finding() || self.ui.find.text() != query => {
@@ -1406,10 +1451,8 @@ impl Painter for WindowBrowser {
         if !std::mem::take(&mut self.accessibility_dirty) && !chrome_changed {
             return None;
         }
-        if chrome_changed {
-            self.chrome_description = self.ui.describe();
-            self.chrome_description_builds = Some(self.ui.builds());
-        }
+        self.chrome_description_builds = Some(self.ui.builds());
+        let chrome = self.ui.descriptions();
         let tab = &self.tabs[self.active];
         let current = tab.id == self.snapshot.tabs[self.snapshot.active].id
             && self
@@ -1443,17 +1486,17 @@ impl Painter for WindowBrowser {
         let focus = if self.chrome_focused {
             self.ui
                 .focused()
-                .and_then(|focus| crate::a11y::focused_index(&self.chrome_description, focus))
+                .and_then(|focus| crate::a11y::focused_index(chrome, focus))
         } else if current {
             self.snapshot
                 .focused
                 .and_then(|focus| crate::a11y::focused_index(described, focus))
-                .map(|index| self.chrome_description.len() + index)
+                .map(|index| chrome.len() + index)
         } else {
             None
         };
         self.accessibility_tree.update(
-            &self.chrome_description,
+            chrome,
             described,
             focus,
             &document,
@@ -1597,24 +1640,16 @@ impl Painter for WindowBrowser {
             });
         }
         if self.interface {
-            let labels = self
-                .tabs
-                .iter()
-                .map(|tab| TabLabel {
-                    id: tab.id.0,
-                    title: tab.title.clone(),
-                    loading: tab.loading,
-                })
-                .collect::<Vec<_>>();
             let tab = &self.tabs[self.active];
-            let spinner = labels
+            let spinner = self
+                .labels
                 .iter()
                 .any(|tab| tab.loading)
                 .then(|| self.started.elapsed().as_secs_f32() * 4.0);
-            let logical = self.ui.build_display_list(
+            let logical = self.ui.build_display_list_with_tabs(
                 viewport.logical_width(),
                 viewport.logical_height(),
-                &labels,
+                &self.labels,
                 self.active,
                 (tab.can_go_back(), tab.can_go_forward()),
                 spinner,

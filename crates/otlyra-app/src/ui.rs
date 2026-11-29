@@ -15,6 +15,8 @@
 //! on white, with the active tab merging into it — so the tab and the page it
 //! belongs to read as one surface, and the inactive ones read as behind it.
 
+use std::sync::Arc;
+
 use otlyra_gfx::kurbo::Affine;
 use otlyra_gfx::peniko::{Color, ImageData, ImageSampler};
 use otlyra_gfx::{DisplayItem, DisplayList};
@@ -82,7 +84,9 @@ const CHEVRON_SIZE: f64 = 22.0;
 /// missing one cannot be two different states.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextField {
-    text: String,
+    /// Event and frame comparisons often keep a copy of the field. Share the
+    /// text across those copies until a real edit changes it.
+    text: Arc<String>,
     caret: usize,
     anchor: usize,
 }
@@ -94,7 +98,7 @@ impl TextField {
         Self {
             caret: text.len(),
             anchor: text.len(),
-            text,
+            text: Arc::new(text),
         }
     }
 
@@ -127,7 +131,7 @@ impl TextField {
 
     /// Replace the text and put the caret at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
+        self.text = Arc::new(text.into());
         self.caret = self.text.len();
         self.anchor = self.caret;
     }
@@ -136,7 +140,7 @@ impl TextField {
     /// what the character replaces.
     pub fn insert(&mut self, character: char) {
         self.remove_selection();
-        self.text.insert(self.caret, character);
+        Arc::make_mut(&mut self.text).insert(self.caret, character);
         self.caret += character.len_utf8();
         self.anchor = self.caret;
     }
@@ -147,7 +151,7 @@ impl TextField {
             return;
         }
         let previous = self.previous_boundary(self.caret);
-        self.text.replace_range(previous..self.caret, "");
+        Arc::make_mut(&mut self.text).replace_range(previous..self.caret, "");
         self.caret = previous;
         self.anchor = previous;
     }
@@ -158,7 +162,7 @@ impl TextField {
             return;
         }
         let next = self.next_boundary(self.caret);
-        self.text.replace_range(self.caret..next, "");
+        Arc::make_mut(&mut self.text).replace_range(self.caret..next, "");
         self.anchor = self.caret;
     }
 
@@ -210,7 +214,9 @@ impl TextField {
 
     /// Empty the field.
     pub fn clear(&mut self) {
-        self.text.clear();
+        if !self.text.is_empty() {
+            Arc::make_mut(&mut self.text).clear();
+        }
         self.caret = 0;
         self.anchor = 0;
     }
@@ -292,13 +298,14 @@ impl TextField {
     /// Control characters are dropped: this is a single-line field, and a
     /// newline pasted into an address is a keystroke nobody typed.
     pub fn paste(&mut self, clipboard: &mut dyn Clipboard) {
-        let Some(pasted) = clipboard.read() else {
+        let Some(mut pasted) = clipboard.read() else {
             return;
         };
         self.remove_selection();
-        for character in pasted.chars().filter(|c| !c.is_control()) {
-            self.text.insert(self.caret, character);
-            self.caret += character.len_utf8();
+        pasted.retain(|c| !c.is_control());
+        if !pasted.is_empty() {
+            Arc::make_mut(&mut self.text).insert_str(self.caret, &pasted);
+            self.caret += pasted.len();
         }
         self.anchor = self.caret;
     }
@@ -310,7 +317,7 @@ impl TextField {
         };
         self.caret = range.start;
         self.anchor = range.start;
-        self.text.replace_range(range, "");
+        Arc::make_mut(&mut self.text).replace_range(range, "");
         true
     }
 
@@ -673,7 +680,7 @@ impl SystemPage {
 }
 
 /// What one tab shows in the strip.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabLabel {
     /// Stable browser-model identity. A strip position is not an identity:
     /// closing the first tab moves every later one.
@@ -701,13 +708,13 @@ pub struct TabLabel {
 struct Appearance {
     width: f64,
     sidebar: Option<sidebar::Look>,
-    tabs: Vec<(u64, String, bool)>,
+    tabs: Arc<[TabLabel]>,
     active: usize,
     history: (bool, bool),
     spinner: Option<f32>,
     pointer: (f64, f64),
     pointer_down: bool,
-    address: String,
+    address: Arc<String>,
     caret: Option<usize>,
     selection: Option<std::ops::Range<usize>>,
     focus: Option<FocusId>,
@@ -743,7 +750,7 @@ struct Appearance {
 /// Everything the find bar draws.
 #[derive(Clone, PartialEq)]
 struct FindLook {
-    text: String,
+    text: Arc<String>,
     caret: Option<usize>,
     selection: Option<std::ops::Range<usize>>,
     status: FindStatus,
@@ -788,7 +795,7 @@ impl Appearance {
 #[derive(Clone, PartialEq)]
 struct TabAppearance {
     width: f64,
-    tabs: Vec<(u64, String, bool)>,
+    tabs: Arc<[TabLabel]>,
     active: usize,
     spinner: Option<f32>,
     focus: Option<FocusId>,
@@ -804,7 +811,7 @@ struct ToolbarAppearance {
     width: f64,
     history: (bool, bool),
     loading: bool,
-    address: String,
+    address: Arc<String>,
     caret: Option<usize>,
     selection: Option<std::ops::Range<usize>>,
     focus: Option<FocusId>,
@@ -1108,6 +1115,8 @@ pub struct BrowserUi {
     builds: u64,
     /// Last frame's tree, kept only so a press lands on what was drawn.
     root: Option<Child<UiAction>>,
+    /// Geometry and semantics from the same frame, shared by hover and accessibility.
+    described: Vec<Described>,
 }
 
 impl Default for BrowserUi {
@@ -1175,6 +1184,7 @@ impl BrowserUi {
             toolbar_focus_end: 0,
             builds: 0,
             root: None,
+            described: Vec::new(),
         }
     }
 
@@ -1187,11 +1197,11 @@ impl BrowserUi {
     ///
     /// Empty before the first frame, which is honest — nothing has been drawn.
     pub fn describe(&self) -> Vec<Described> {
-        let mut out = Vec::new();
-        if let Some(root) = self.root.as_ref() {
-            root.describe(&mut out);
-        }
-        out
+        self.described.clone()
+    }
+
+    pub(crate) fn descriptions(&self) -> &[Described] {
+        &self.described
     }
 
     /// Which control holds the keyboard, for whoever is reading the description.
@@ -1370,7 +1380,7 @@ impl BrowserUi {
     fn rest_on_what_is_under_the_pointer(&mut self) {
         // Nothing is named while the button is down or a panel is open: a
         // reader dragging or choosing is not asking what anything is called.
-        if self.pointer_down || self.popup_open() {
+        if self.pointer_down || self.popup_open() || !self.owns_pointer() {
             self.resting = None;
             return;
         }
@@ -1378,18 +1388,17 @@ impl BrowserUi {
         // The innermost match, which is the last described: the cross inside a
         // tab is what the pointer is on when it is over both.
         let found = self
-            .describe()
-            .into_iter()
+            .described
+            .iter()
             .rfind(|node| node.enabled && !node.label.is_empty() && node.rect.contains(x, y));
         match found {
             Some(node) => {
-                let same = self
-                    .resting
-                    .as_ref()
-                    .is_some_and(|resting| resting.label == node.label);
+                let same = self.resting.as_ref().is_some_and(|resting| {
+                    resting.label == node.label && resting.anchor == node.rect
+                });
                 if !same {
                     self.resting = Some(Resting {
-                        label: node.label,
+                        label: node.label.clone(),
                         anchor: node.rect,
                         since: std::time::Instant::now(),
                     });
@@ -1574,7 +1583,7 @@ impl BrowserUi {
         let action = self
             .root
             .as_mut()
-            .and_then(|root| root.event(&Event::PointerPressed, &mut cx));
+            .and_then(|root| root.event(&Event::PointerHit, &mut cx));
         self.pointer = pointer;
         self.pointer_down = down;
         action
@@ -1995,7 +2004,7 @@ impl BrowserUi {
         action: otlyra_platform::AccessibilityAction,
         text: &mut TextEngine,
     ) -> Option<UiAction> {
-        let (focus, event) = crate::widget::accessibility_input(&self.describe(), index, action)?;
+        let (focus, event) = crate::widget::accessibility_input(&self.described, index, action)?;
         self.focused = Some(focus);
         Some(match event {
             None => UiAction::None,
@@ -2378,7 +2387,30 @@ impl BrowserUi {
         history: (bool, bool),
         spinner: Option<f32>,
         text: &mut TextEngine,
-    ) -> std::sync::Arc<DisplayList> {
+    ) -> Arc<DisplayList> {
+        self.build_display_list_with_tabs(
+            width,
+            height,
+            &Arc::from(tabs),
+            active,
+            history,
+            spinner,
+            text,
+        )
+    }
+
+    /// Paint from the native window's existing tab labels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_display_list_with_tabs(
+        &mut self,
+        width: f64,
+        height: f64,
+        tabs: &Arc<[TabLabel]>,
+        active: usize,
+        history: (bool, bool),
+        spinner: Option<f32>,
+        text: &mut TextEngine,
+    ) -> Arc<DisplayList> {
         // Before the key is taken, so a frame that has to slide is the frame
         // that is built rather than the one after it. What it reads is the last
         // frame's geometry, which is the rule every hit test here already keeps.
@@ -2395,10 +2427,7 @@ impl BrowserUi {
                     std::time::Instant::now(),
                 )
             }),
-            tabs: tabs
-                .iter()
-                .map(|tab| (tab.id, tab.title.clone(), tab.loading))
-                .collect(),
+            tabs: Arc::clone(tabs),
             active,
             history,
             spinner,
@@ -2419,7 +2448,7 @@ impl BrowserUi {
                 self.pointer
             },
             pointer_down: self.pointer_down,
-            address: self.address.text().to_owned(),
+            address: Arc::clone(&self.address.text),
             caret: self.address_focused().then(|| self.address.caret()),
             selection: self
                 .address_focused()
@@ -2428,7 +2457,7 @@ impl BrowserUi {
             focus: self.focused,
             popup: self.popup.clone().map(|popup| (height, popup)),
             find: self.finding().then(|| FindLook {
-                text: self.find.text().to_owned(),
+                text: Arc::clone(&self.find.text),
                 caret: self.find_focused().then(|| self.find.caret()),
                 selection: self.find_focused().then(|| self.find.selection()).flatten(),
                 status: self.find_status,
@@ -2445,10 +2474,27 @@ impl BrowserUi {
         // frame's list. The tree is kept too, so a press still meets the
         // rectangles that are on screen.
         if let Some((built, list_of)) = &self.cache
-            && *built == appearance
             && self.root.is_some()
         {
-            return std::sync::Arc::clone(list_of);
+            let pointer = appearance.pointer;
+            if let Some(sidebar) = &self.sidebar
+                && built.pointer != pointer
+                && !built.pointer_down
+                && !appearance.pointer_down
+                && built.popup.is_none()
+                && appearance.popup.is_none()
+                && built.pointer_in_band(0.0, UI_HEIGHT).is_none()
+                && appearance.pointer_in_band(0.0, UI_HEIGHT).is_none()
+                && sidebar.same_paint_hover(built.pointer, pointer)
+            {
+                // Row hover is already in the sidebar's look. Inside the same
+                // painted control, the pointer's exact pixel does not matter.
+                appearance.pointer = built.pointer;
+            }
+            if *built == appearance {
+                return Arc::clone(list_of);
+            }
+            appearance.pointer = pointer;
         }
 
         let previous_chrome = self.cache.as_ref().and_then(|(old, list)| {
@@ -2505,6 +2551,8 @@ impl BrowserUi {
         root.measure(surface, &mut cx);
         root.place(Rect::new(0.0, 0.0, surface.width, surface.height), &mut cx);
         root.draw(&mut cx, list);
+        self.described.clear();
+        root.describe(&mut self.described);
         let tab_nodes = self
             .tab_runtime
             .children(self.tab_runtime_root)
@@ -2549,7 +2597,7 @@ impl BrowserUi {
             self.focused = Some(id);
             appearance.focus = Some(id);
             appearance.find = self.finding().then(|| FindLook {
-                text: self.find.text().to_owned(),
+                text: Arc::clone(&self.find.text),
                 caret: Some(self.find.caret()),
                 selection: self.find.selection(),
                 status: self.find_status,
@@ -2558,18 +2606,12 @@ impl BrowserUi {
         // Where the field is, from the frame that placed it: the suggestions
         // hang under it, and a rectangle worked out a second time from the
         // toolbar's arithmetic would part company with the one on screen.
-        let field = {
-            let mut described = Vec::new();
-            self.root
-                .as_ref()
-                .expect("the chrome tree was just built")
-                .describe(&mut described);
-            described
-                .into_iter()
-                .find(|node| node.role == Role::TextInput)
-                .expect("the toolbar has an address field")
-                .rect
-        };
+        let field = self
+            .described
+            .iter()
+            .find(|node| node.role == Role::TextInput)
+            .expect("the toolbar has an address field")
+            .rect;
         self.address_rect = field;
         // The focus halo reaches three logical pixels outside the field and
         // antialiasing can touch one more.
@@ -2611,7 +2653,7 @@ impl BrowserUi {
             width: appearance.width,
             history: appearance.history,
             loading: appearance.spinner.is_some(),
-            address: appearance.address.clone(),
+            address: Arc::clone(&appearance.address),
             caret: appearance.caret,
             selection: appearance.selection.clone(),
             focus: appearance.focus,
@@ -2623,23 +2665,29 @@ impl BrowserUi {
             let previous = self.tab_appearance.as_ref();
             let previous_active = previous
                 .and_then(|state| state.tabs.get(state.active))
-                .map(|tab| tab.0);
+                .map(|tab| tab.id);
             let current_active = tabs.get(active).map(|tab| tab.id);
             let geometry_changed = previous.is_none_or(|state| {
                 state.width != appearance.width || state.tab_scroll != appearance.tab_scroll
             });
-            let specs = tabs.iter().map(|tab| {
-                let old = previous.and_then(|state| state.tabs.iter().find(|old| old.0 == tab.id));
+            let specs = tabs.iter().enumerate().map(|(index, tab)| {
+                let old = previous.and_then(|state| {
+                    state
+                        .tabs
+                        .get(index)
+                        .filter(|old| old.id == tab.id)
+                        .or_else(|| state.tabs.iter().find(|old| old.id == tab.id))
+                });
                 let mut dirty = UiDirty::default();
                 if geometry_changed {
                     dirty = dirty.union(UiDirty::LAYOUT).union(UiDirty::SEMANTICS);
                 }
-                if old.is_none_or(|old| old.1 != tab.title || old.2 != tab.loading)
+                if old.is_none_or(|old| old.title != tab.title || old.loading != tab.loading)
                     || previous.is_some_and(|state| state.focus != appearance.focus)
                     || previous_active != current_active
                         && (previous_active == Some(tab.id) || current_active == Some(tab.id))
                     || previous.is_some_and(|state| state.spinner != spinner)
-                        && (tab.loading || old.is_some_and(|old| old.2))
+                        && (tab.loading || old.is_some_and(|old| old.loading))
                 {
                     dirty = dirty.union(UiDirty::PAINT).union(UiDirty::SEMANTICS);
                 }
@@ -3810,6 +3858,42 @@ mod tests {
         assert_eq!(ui.sidebar_frame().unwrap().0, Rect::ZERO);
         assert_eq!(ui.action_at(point.0, point.1, &mut text), None);
         assert!(std::sync::Arc::ptr_eq(&first, &hidden));
+    }
+
+    #[test]
+    fn moving_across_a_drawer_row_reuses_its_paint_until_the_close_button() {
+        let mut text = TextEngine::new();
+        let mut ui = BrowserUi::new();
+        ui.enable_sidebar(true);
+        let labels = labels(3);
+        let paint = |ui: &mut BrowserUi, text: &mut TextEngine| {
+            ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, text);
+            ui.sidebar_frame().unwrap().1
+        };
+        paint(&mut ui, &mut text);
+        let row = ui
+            .descriptions()
+            .iter()
+            .find(|node| node.label == "Tab 1")
+            .unwrap()
+            .rect;
+        let y = row.y + row.height / 2.0;
+        let close = ui
+            .descriptions()
+            .iter()
+            .find(|node| {
+                node.label == "Close tab"
+                    && node.rect.contains(node.rect.x + node.rect.width / 2.0, y)
+            })
+            .unwrap()
+            .rect;
+
+        ui.pointer_moved(row.x + 40.0, y, &mut text);
+        let hovered = paint(&mut ui, &mut text);
+        ui.pointer_moved(row.x + 45.0, y, &mut text);
+        assert!(Arc::ptr_eq(&hovered, &paint(&mut ui, &mut text)));
+        ui.pointer_moved(close.x + close.width / 2.0, y, &mut text);
+        assert!(!Arc::ptr_eq(&hovered, &paint(&mut ui, &mut text)));
     }
 
     /// Draw one frame, which is what gives the interface the geometry every

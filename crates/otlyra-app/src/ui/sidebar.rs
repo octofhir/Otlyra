@@ -20,7 +20,11 @@ const EDGE: f64 = 12.0;
 const SLIDE: Duration = Duration::from_millis(210);
 const HIGHLIGHT: Duration = Duration::from_millis(150);
 
-type Frame = (Rect, Arc<DisplayList>);
+struct Frame {
+    visible: Rect,
+    list: Arc<DisplayList>,
+    hover: Vec<Rect>,
+}
 
 pub(super) struct Sidebar {
     latched: bool,
@@ -61,7 +65,11 @@ impl Sidebar {
             previous_selection: None,
             hover: None,
             leaving_hover: None,
-            frame: Rc::new(RefCell::new((Rect::ZERO, Arc::clone(&empty)))),
+            frame: Rc::new(RefCell::new(Frame {
+                visible: Rect::ZERO,
+                list: Arc::clone(&empty),
+                hover: Vec::new(),
+            })),
             empty,
         }
     }
@@ -138,12 +146,20 @@ impl Sidebar {
     }
 
     pub(super) fn contains(&self, x: f64, y: f64) -> bool {
-        self.frame.borrow().0.contains(x, y)
+        self.frame.borrow().visible.contains(x, y)
     }
 
-    pub(super) fn frame(&self) -> Frame {
+    pub(super) fn frame(&self) -> (Rect, Arc<DisplayList>) {
         let frame = self.frame.borrow();
-        (frame.0, Arc::clone(&frame.1))
+        (frame.visible, Arc::clone(&frame.list))
+    }
+
+    pub(super) fn same_paint_hover(&self, before: (f64, f64), after: (f64, f64)) -> bool {
+        self.frame
+            .borrow()
+            .hover
+            .iter()
+            .all(|rect| rect.contains(before.0, before.1) == rect.contains(after.0, after.1))
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -255,7 +271,10 @@ impl Sidebar {
     ) -> Option<Child<UiAction>> {
         places.borrow_mut().clear();
         if look.rect == Rect::ZERO {
-            self.frame.replace((Rect::ZERO, Arc::clone(&self.empty)));
+            let mut frame = self.frame.borrow_mut();
+            frame.visible = Rect::ZERO;
+            frame.list = Arc::clone(&self.empty);
+            frame.hover.clear();
             return None;
         }
         let theme = cx.theme.clone();
@@ -387,11 +406,19 @@ impl Widget<UiAction> for Panel {
         let mut list = DisplayList::new();
         fill_rounded(&mut list, self.rect, cx.theme.surface_sunken, 14.0);
         ring(&mut list, self.rect, cx.theme.border, 14.0, 1.0);
+        let mut hover = std::mem::take(&mut self.frame.borrow_mut().hover);
+        hover.clear();
+        let outer_hover = cx.paint_hover.replace(hover);
         self.child.draw(cx, &mut list);
+        let hover = std::mem::replace(&mut cx.paint_hover, outer_hover).unwrap_or_default();
         let x = self.rect.x.max(0.0);
         let width = (self.rect.x + self.rect.width - x).max(0.0);
         let visible = Rect::new(x, self.rect.y, width, self.rect.height);
-        self.frame.replace((visible, Arc::new(list)));
+        self.frame.replace(Frame {
+            visible,
+            list: Arc::new(list),
+            hover,
+        });
     }
 
     fn event(&mut self, event: &Event, cx: &mut Cx) -> Option<UiAction> {
@@ -404,7 +431,7 @@ impl Widget<UiAction> for Panel {
     fn describe(&self, out: &mut Vec<Described>) {
         let start = out.len();
         self.child.describe(out);
-        let visible = self.frame.borrow().0.to_kurbo();
+        let visible = self.frame.borrow().visible.to_kurbo();
         for node in &mut out[start..] {
             let rect = node.rect.to_kurbo().intersect(visible);
             node.rect = Rect::new(rect.x0, rect.y0, rect.width(), rect.height());
