@@ -2,7 +2,6 @@
 
 use crate::display_list::{DisplayItem, DisplayList};
 use crate::paint_target::PaintTarget;
-use kurbo::Affine;
 use peniko::ImageBrushRef;
 
 /// Replay `list` into `target`.
@@ -23,17 +22,15 @@ pub fn render(list: &DisplayList, target: &mut dyn PaintTarget) {
 pub fn render_scrolled(list: &DisplayList, target: &mut dyn PaintTarget, offsets: &[kurbo::Vec2]) {
     let _span = tracing::info_span!("paint", items = list.len()).entered();
 
-    // One shift per id, worked out the first time the id is met.
-    let mut shifts: Vec<(crate::SpatialId, Affine)> = Vec::new();
+    // Most commands share the previous item's spatial. Lookup after a change
+    // is already constant-time because the offsets are indexed by spatial id.
+    let mut current = crate::SpatialId::VIEWPORT;
+    let mut shift = list.shift(current, offsets);
     for (spatial, item) in list.items_with_spatial() {
-        let shift = match shifts.iter().find(|(id, _)| *id == spatial) {
-            Some((_, shift)) => *shift,
-            None => {
-                let shift = list.shift(spatial, offsets);
-                shifts.push((spatial, shift));
-                shift
-            }
-        };
+        if spatial != current {
+            current = spatial;
+            shift = list.shift(spatial, offsets);
+        }
         match item {
             DisplayItem::PushLayer {
                 blend,
@@ -121,8 +118,7 @@ pub fn render_scrolled(list: &DisplayList, target: &mut dyn PaintTarget, offsets
                 *clip_rect,
             ),
 
-            // Hit-test regions are not painted. They travel in the same list so
-            // that hit testing cannot drift away from what was drawn.
+            // Hit-test regions travel with their paint geometry.
             DisplayItem::HitTest { .. } => {}
         }
     }

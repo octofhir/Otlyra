@@ -41,7 +41,8 @@ mod render;
 mod skia;
 
 pub use display_list::{
-    DisplayItem, DisplayList, FontId, FontTable, HitTestId, ImageResource, SpatialId,
+    DisplayItem, DisplayList, FontId, FontTable, HitTestId, ImageResource, PreparedSpatialBounds,
+    SpatialId,
 };
 pub use hit_test::{Hit, hit_test, hit_test_all};
 pub use paint_target::{Glyph, PaintShape, PaintTarget};

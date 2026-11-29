@@ -9,7 +9,9 @@
 //! path the window runs, rather than a second whole-surface paint that can agree
 //! with the tests and disagree with the screen.
 
-use otlyra_gfx::{PaintTarget, SkiaPainter};
+use std::sync::{Arc, Weak};
+
+use otlyra_gfx::{DisplayList, PaintTarget, PreparedSpatialBounds, SkiaPainter};
 
 use crate::{FrameRequest, LayerId, LayerRect, Painter, PlatformEvent, Scene, Viewport};
 
@@ -87,8 +89,44 @@ struct Retained {
     id: LayerId,
     epoch: u64,
     rect: LayerRect,
-    list: std::sync::Arc<otlyra_gfx::DisplayList>,
+    list: Arc<DisplayList>,
     offsets: Vec<otlyra_gfx::kurbo::Vec2>,
+    background: Option<otlyra_gfx::peniko::Color>,
+}
+
+// Large clipped scenes can still redraw. Bound the scroll index independently
+// of a page's display list and keep only the last candidate per surface.
+const MAX_SCROLL_BOUNDS_OPS: usize = 16_384;
+
+#[derive(Default)]
+struct ScrollBoundsCache {
+    cached: Option<(Weak<DisplayList>, Option<PreparedSpatialBounds>)>,
+}
+
+impl ScrollBoundsCache {
+    fn prepare(&mut self, list: &Arc<DisplayList>) -> Option<&PreparedSpatialBounds> {
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|(key, _)| key.as_ptr() != Arc::as_ptr(list))
+        {
+            self.cached = Some((
+                Arc::downgrade(list),
+                list.prepare_spatial_bounds(MAX_SCROLL_BOUNDS_OPS),
+            ));
+        }
+        self.cached.as_ref().and_then(|(_, bounds)| bounds.as_ref())
+    }
+
+    fn retain_for(&mut self, layers: &[crate::SceneLayer]) {
+        if let Some((key, _)) = &self.cached
+            && !layers
+                .iter()
+                .any(|layer| Arc::as_ptr(&layer.list) == key.as_ptr())
+        {
+            self.cached = None;
+        }
+    }
 }
 
 /// The persistent raster surface and the layers that are currently on it.
@@ -101,6 +139,7 @@ pub(crate) struct SceneCompositor {
     surface: Option<SkiaPainter>,
     /// Last presented frame's layers, in order.
     prev: Vec<Retained>,
+    scroll_bounds: ScrollBoundsCache,
     /// Whether a full composite has reached the caller. Until it has, and after
     /// any surface reallocation, the compositor owes a whole-surface frame.
     composited_once: bool,
@@ -111,6 +150,7 @@ impl SceneCompositor {
         Self {
             surface: None,
             prev: Vec::new(),
+            scroll_bounds: ScrollBoundsCache::default(),
             composited_once: false,
         }
     }
@@ -169,21 +209,24 @@ impl SceneCompositor {
                 apply_scroll(surface, scene, scroll);
                 // Every pixel of the moved layer is new to the screen, and so is
                 // anything drawn outside it for another layer.
-                let rect = scroll
-                    .repaint
-                    .iter()
-                    .fold(scroll.rect, |union, rect| union.union(rect));
-                let pixels = surface
-                    .read_rgba8_rect(rect.x, rect.y, rect.width, rect.height)
-                    .map_err(Box::new)?;
-                Upload::Region {
-                    pixels,
-                    rect: crate::present::DamageRect {
-                        x: rect.x,
-                        y: rect.y,
-                        width: rect.width,
-                        height: rect.height,
+                let moved = (scroll.by != (0, 0)).then_some(scroll.rect);
+                match moved
+                    .into_iter()
+                    .chain(scroll.repaint.iter().copied())
+                    .reduce(|a, b| a.union(&b))
+                {
+                    Some(rect) => Upload::Region {
+                        pixels: surface
+                            .read_rgba8_rect(rect.x, rect.y, rect.width, rect.height)
+                            .map_err(Box::new)?,
+                        rect: crate::present::DamageRect {
+                            x: rect.x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
+                        },
                     },
+                    None => Upload::Unchanged,
                 }
             }
         };
@@ -196,11 +239,12 @@ impl SceneCompositor {
     /// The CPU path answers that from its Skia surface; the opt-in GPU path
     /// answers it from its wgpu texture. Keeping the layer history here means
     /// both backends use one damage algorithm.
-    pub(crate) fn plan(&self, scene: &Scene, surface_reallocated: bool) -> Damage {
+    pub(crate) fn plan(&mut self, scene: &Scene, surface_reallocated: bool) -> Damage {
         plan_damage(
             &self.prev,
             &scene.layers,
             surface_reallocated || !self.composited_once,
+            &mut self.scroll_bounds,
         )
     }
 
@@ -218,6 +262,7 @@ impl SceneCompositor {
         painter.paint(surface, viewport);
         // Layers no longer describe what is on the surface.
         self.prev.clear();
+        self.scroll_bounds.retain_for(&[]);
         self.composited_once = false;
         Ok(surface.read_rgba8().map_err(Box::new)?)
     }
@@ -225,6 +270,7 @@ impl SceneCompositor {
     /// Remember the layers now on the surface. Called once a frame has actually
     /// reached its destination: a frame that was dropped must be recomposed.
     pub(crate) fn commit(&mut self, scene: &Scene) {
+        self.scroll_bounds.retain_for(&scene.layers);
         self.prev = scene
             .layers
             .iter()
@@ -232,8 +278,9 @@ impl SceneCompositor {
                 id: layer.id,
                 epoch: layer.epoch,
                 rect: layer.rect,
-                list: std::sync::Arc::clone(&layer.list),
+                list: Arc::clone(&layer.list),
                 offsets: layer.offsets.clone(),
+                background: layer.background,
             })
             .collect();
         self.composited_once = true;
@@ -274,26 +321,45 @@ impl SceneCompositor {
 /// place and changed only its offsets has scrolled, and its pixels are moved
 /// rather than drawn (see [`Scroll`]). Otherwise the damage is the union of the
 /// old and new rectangles of every layer whose epoch or rectangle moved.
-fn plan_damage(prev: &[Retained], next: &[crate::SceneLayer], forced_full: bool) -> Damage {
+fn plan_damage(
+    prev: &[Retained],
+    next: &[crate::SceneLayer],
+    forced_full: bool,
+    bounds: &mut ScrollBoundsCache,
+) -> Damage {
     if forced_full || prev.len() != next.len() {
         return Damage::Full;
     }
     let mut damage: Option<LayerRect> = None;
-    let mut scroll: Option<Scroll> = None;
-    for (previous, layer) in prev.iter().zip(next.iter()) {
+    let mut scroll = None;
+    for (index, (previous, layer)) in prev.iter().zip(next.iter()).enumerate() {
         if previous.id != layer.id {
             return Damage::Full;
         }
-        if previous.epoch == layer.epoch && previous.rect == layer.rect {
+        let same_background = previous.background == layer.background;
+        let same_offsets = previous.offsets == layer.offsets;
+        if previous.epoch == layer.epoch
+            && previous.rect == layer.rect
+            && same_background
+            && same_offsets
+        {
             continue;
         }
         if scroll.is_none()
             && previous.rect == layer.rect
-            && std::sync::Arc::ptr_eq(&previous.list, &layer.list)
-            && let Some(planned) =
-                plan_scroll(&layer.list, &previous.offsets, &layer.offsets, layer.rect)
+            && same_background
+            && !same_offsets
+            && Arc::ptr_eq(&previous.list, &layer.list)
+            && let Some(geometry) = bounds.prepare(&layer.list)
+            && let Some(planned) = plan_scroll(
+                &layer.list,
+                geometry,
+                &previous.offsets,
+                &layer.offsets,
+                layer.rect,
+            )
         {
-            scroll = Some(planned);
+            scroll = Some((index, planned));
             continue;
         }
         // A layer that stayed where it is and says which part of itself
@@ -301,7 +367,9 @@ fn plan_damage(prev: &[Retained], next: &[crate::SceneLayer], forced_full: bool)
         // where it was as well, and its own account of what changed inside it
         // says nothing about the pixels it has left behind.
         let moved = match layer.dirty {
-            Some(dirty) if previous.rect == layer.rect => clamp(dirty, layer.rect),
+            Some(dirty) if previous.rect == layer.rect && same_background && same_offsets => {
+                clamp(dirty, layer.rect)
+            }
             _ => previous.rect.union(&layer.rect),
         };
         // A layer may change content that is clipped wholly outside its
@@ -318,19 +386,46 @@ fn plan_damage(prev: &[Retained], next: &[crate::SceneLayer], forced_full: bool)
     match (scroll, damage) {
         (None, None) => Damage::Unchanged,
         (None, Some(rect)) => Damage::Region(rect),
-        (Some(mut scroll), extra) => {
-            // Another layer over the scrolled one would have its pixels moved
-            // along with it; then the layer is simply drawn again.
-            let covered = next
+        (Some((index, mut scroll)), extra) => {
+            let by = otlyra_gfx::kurbo::Vec2::new(f64::from(scroll.by.0), f64::from(scroll.by.1));
+            if scroll.by != (0, 0) {
+                // Repair the other layers' pixels both where the copy took
+                // them and where their current contents belong. A narrow
+                // sidebar need not prevent the rest of the page from moving.
+                for (other, (was, is)) in prev.iter().zip(next).enumerate() {
+                    if other == index {
+                        continue;
+                    }
+                    let was = clamp(was.rect, scroll.rect);
+                    if !was.is_empty() {
+                        let shifted = clamp(pixel_rect(kurbo_rect(was) + by), scroll.rect);
+                        if !shifted.is_empty() {
+                            scroll.repaint.push(shifted);
+                        }
+                    }
+                    let is = clamp(is.rect, scroll.rect);
+                    if !is.is_empty() {
+                        scroll.repaint.push(is);
+                    }
+                }
+            }
+            let area = |rect: &LayerRect| u64::from(rect.width) * u64::from(rect.height);
+            scroll.repaint.extend(extra);
+            scroll.repaint = merged(scroll.repaint);
+            let drawn: u64 = scroll
+                .repaint
                 .iter()
-                .filter(|layer| layer.rect != scroll.rect)
-                .any(|layer| layer.rect.intersects(&scroll.rect));
-            if covered {
+                .map(|rect| area(&clamp(*rect, scroll.rect)))
+                .sum();
+            if drawn * 5 > area(&scroll.rect) * 3 {
                 let rect = extra.map_or(scroll.rect, |extra| extra.union(&scroll.rect));
                 return Damage::Region(rect);
             }
-            scroll.repaint.extend(extra);
-            Damage::Scrolled(scroll)
+            if scroll.by == (0, 0) && scroll.repaint.is_empty() {
+                Damage::Unchanged
+            } else {
+                Damage::Scrolled(scroll)
+            }
         }
     }
 }
@@ -345,7 +440,8 @@ fn plan_damage(prev: &[Retained], next: &[crate::SceneLayer], forced_full: bool)
 /// at all, like a fixed header — is drawn again both where the move put its old
 /// pixels and where it is now.
 fn plan_scroll(
-    list: &otlyra_gfx::DisplayList,
+    list: &DisplayList,
+    geometry: &PreparedSpatialBounds,
     before: &[otlyra_gfx::kurbo::Vec2],
     after: &[otlyra_gfx::kurbo::Vec2],
     rect: LayerRect,
@@ -353,10 +449,7 @@ fn plan_scroll(
     // Where each part is, cut to what the clips let through: the contents of a
     // panel reach as far as there is content, but only the panel's rectangle of
     // them is on the screen.
-    let (was_at, is_at) = (
-        list.spatial_bounds_at(before),
-        list.spatial_bounds_at(after),
-    );
+    let (was_at, is_at) = (geometry.at(before), geometry.at(after));
     let bulk = is_at
         .iter()
         .max_by(|(_, _, one), (_, _, other)| one.area().total_cmp(&other.area()))?
@@ -424,12 +517,6 @@ fn plan_scroll(
         }
     }
 
-    let repaint = merged(repaint);
-    let area = |rect: &LayerRect| u64::from(rect.width) * u64::from(rect.height);
-    let drawn: u64 = repaint.iter().map(area).sum();
-    if drawn * 5 > area(&rect) * 3 {
-        return None;
-    }
     Some(Scroll {
         rect,
         by: by_pixels,
@@ -483,12 +570,7 @@ fn pixel_rect(area: otlyra_gfx::kurbo::Rect) -> LayerRect {
 
 /// Draw `rect` of the surface afresh from every layer that reaches it.
 fn redraw(surface: &mut SkiaPainter, scene: &Scene, rect: LayerRect) {
-    let clip = otlyra_gfx::kurbo::Rect::new(
-        f64::from(rect.x),
-        f64::from(rect.y),
-        f64::from(rect.x + rect.width),
-        f64::from(rect.y + rect.height),
-    );
+    let clip = kurbo_rect(rect);
     surface.clip_to(clip);
     surface.clear_rect(clip);
     for layer in &scene.layers {
@@ -503,16 +585,10 @@ fn redraw(surface: &mut SkiaPainter, scene: &Scene, rect: LayerRect) {
 pub(crate) fn draw_layer(surface: &mut SkiaPainter, layer: &crate::SceneLayer) {
     if let Some(colour) = layer.background {
         use otlyra_gfx::PaintTarget as _;
-        let rect = layer.rect;
         surface.fill_rect(
             otlyra_gfx::kurbo::Affine::IDENTITY,
             (&otlyra_gfx::peniko::Brush::Solid(colour)).into(),
-            otlyra_gfx::kurbo::Rect::new(
-                f64::from(rect.x),
-                f64::from(rect.y),
-                f64::from(rect.x + rect.width),
-                f64::from(rect.y + rect.height),
-            ),
+            kurbo_rect(layer.rect),
         );
     }
     otlyra_gfx::render_scrolled(&layer.list, surface, &layer.offsets);
@@ -520,19 +596,21 @@ pub(crate) fn draw_layer(surface: &mut SkiaPainter, layer: &crate::SceneLayer) {
 
 /// Move a scrolled layer's pixels and draw what the move could not account for.
 pub(crate) fn apply_scroll(surface: &mut SkiaPainter, scene: &Scene, scroll: &Scroll) {
-    let rect = scroll.rect;
-    surface.shift_rect(
-        otlyra_gfx::kurbo::Rect::new(
-            f64::from(rect.x),
-            f64::from(rect.y),
-            f64::from(rect.x + rect.width),
-            f64::from(rect.y + rect.height),
-        ),
-        scroll.by,
-    );
+    if scroll.by != (0, 0) {
+        surface.shift_rect(kurbo_rect(scroll.rect), scroll.by);
+    }
     for area in &scroll.repaint {
         redraw(surface, scene, *area);
     }
+}
+
+fn kurbo_rect(rect: LayerRect) -> otlyra_gfx::kurbo::Rect {
+    otlyra_gfx::kurbo::Rect::new(
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.x + rect.width),
+        f64::from(rect.y + rect.height),
+    )
 }
 
 /// A layer's own account of what changed inside it, held to the layer's bounds.
@@ -713,7 +791,12 @@ mod tests {
             rect,
             list: std::sync::Arc::new(otlyra_gfx::DisplayList::new()),
             offsets: Vec::new(),
+            background: None,
         }
+    }
+
+    fn plan_damage(prev: &[Retained], next: &[crate::SceneLayer], forced_full: bool) -> Damage {
+        super::plan_damage(prev, next, forced_full, &mut ScrollBoundsCache::default())
     }
 
     /// A page: forty bands down it that scroll, and a header fixed to the top
@@ -860,6 +943,10 @@ mod tests {
             .map(|rect| rect.width * rect.height)
             .sum();
         assert!(drawn <= 44 * 64, "drew {drawn} pixels for a 40 by 60 panel");
+        let Upload::Region { rect, .. } = composited.upload else {
+            panic!("the panel's scroll only needs a partial upload");
+        };
+        assert!(rect.width <= 44 && rect.height <= 64);
         moved.commit(&frame);
 
         let mut whole = SceneCompositor::new();
@@ -883,6 +970,63 @@ mod tests {
             ..layer(0, 2, area)
         }];
         assert_eq!(plan_damage(&prev, &next, false), Damage::Region(area));
+    }
+
+    #[test]
+    fn a_scroll_must_not_copy_pixels_from_an_overlapping_layer() {
+        let list = scrolling_page();
+        let area = rect(0, 0, 100, 200);
+        let prev = [
+            Retained {
+                offsets: scrolled(0.0),
+                list: Arc::clone(&list),
+                ..kept(0, 1, area)
+            },
+            kept(1, 1, area),
+        ];
+        for overlay in [area, rect(0, 0, 0, 0)] {
+            let next = [
+                crate::SceneLayer {
+                    offsets: scrolled(40.0),
+                    list: Arc::clone(&list),
+                    ..layer(0, 2, area)
+                },
+                layer(1, 2, overlay),
+            ];
+            assert_eq!(plan_damage(&prev, &next, false), Damage::Region(area));
+        }
+    }
+
+    #[test]
+    fn a_narrow_overlay_keeps_scroll_reuse_and_the_right_pixels() {
+        let list = scrolling_page();
+        let area = rect(0, 0, 100, 200);
+        let scene = |y: f64, overlay: LayerRect, epoch: u64| crate::Scene {
+            layers: vec![
+                crate::SceneLayer {
+                    list: Arc::clone(&list),
+                    offsets: scrolled(y),
+                    ..layer(0, epoch, area)
+                },
+                crate::SceneLayer {
+                    background: Some(otlyra_gfx::peniko::Color::BLACK),
+                    ..layer(1, epoch, overlay)
+                },
+            ],
+        };
+        let viewport = Viewport::new(100, 200, 1.0);
+        let before = scene(0.0, rect(0, 20, 16, 160), 1);
+        let after = scene(10.0, rect(0, 20, 20, 160), 2);
+        let mut moved = SceneCompositor::new();
+        moved.rasterize(&before, viewport).unwrap();
+        moved.commit(&before);
+        let pass = moved.rasterize(&after, viewport).unwrap();
+        assert!(matches!(pass.damage, Damage::Scrolled(_)));
+        assert!(pass.damage.pixels(viewport) < 10_000);
+
+        let mut whole = SceneCompositor::new();
+        whole.rasterize(&after, viewport).unwrap();
+        assert_eq!(moved.read_rgba8().unwrap(), whole.read_rgba8().unwrap());
     }
 
     #[test]

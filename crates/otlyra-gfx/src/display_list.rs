@@ -323,6 +323,55 @@ pub struct DisplayList {
     frame: Affine,
 }
 
+/// Paint and clip geometry prepared once for a retained display list.
+pub struct PreparedSpatialBounds {
+    frame: Affine,
+    operations: Vec<BoundsOp>,
+}
+
+enum BoundsOp {
+    Clip(SpatialId, Rect),
+    EndClip,
+    Paint(SpatialId, Rect, usize),
+}
+
+impl PreparedSpatialBounds {
+    /// The visible bounds and count of each spatial at the given offsets.
+    pub fn at(&self, offsets: &[kurbo::Vec2]) -> Vec<(SpatialId, usize, Rect)> {
+        let mut found = Vec::<(SpatialId, usize, Rect)>::new();
+        let mut clips = Vec::<Rect>::new();
+        let shift = |id| spatial_shift(self.frame, id, offsets).translation();
+        for operation in &self.operations {
+            let (spatial, mut bounds, count) = match *operation {
+                BoundsOp::Clip(id, rect) => {
+                    let rect = rect + shift(id);
+                    clips.push(clips.last().map_or(rect, |outer| outer.intersect(rect)));
+                    continue;
+                }
+                BoundsOp::EndClip => {
+                    clips.pop();
+                    continue;
+                }
+                BoundsOp::Paint(id, rect, count) => (id, rect + shift(id), count),
+            };
+            if let Some(clip) = clips.last() {
+                bounds = bounds.intersect(*clip);
+                if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                    continue;
+                }
+            }
+            match found.iter_mut().find(|(id, _, _)| *id == spatial) {
+                Some((_, total, union)) => {
+                    *total += count;
+                    *union = union.union(bounds);
+                }
+                None => found.push((spatial, count, bounds)),
+            }
+        }
+        found
+    }
+}
+
 fn identity() -> Affine {
     Affine::IDENTITY
 }
@@ -435,48 +484,56 @@ impl DisplayList {
     /// panel, and it is only the panel's own rectangle of them that anybody sees
     /// — or that has to be drawn again when they move.
     pub fn spatial_bounds_at(&self, offsets: &[kurbo::Vec2]) -> Vec<(SpatialId, usize, Rect)> {
+        self.prepare_spatial_bounds(usize::MAX)
+            .expect("unlimited bounds preparation")
+            .at(offsets)
+    }
+
+    /// Prepare bounds for repeated scroll planning. Returns `None` if the
+    /// geometry would exceed the caller's operation budget.
+    pub fn prepare_spatial_bounds(&self, limit: usize) -> Option<PreparedSpatialBounds> {
         use kurbo::Shape;
-        let mut found: Vec<(SpatialId, usize, Rect)> = Vec::new();
-        let mut clips: Vec<Option<Rect>> = Vec::new();
+        let mut operations = Vec::new();
+        let mut depth = 0_usize;
         for (spatial, item) in self.items_with_spatial() {
-            let shift = self.shift(spatial, offsets);
-            match item {
+            let operation = match item {
                 DisplayItem::PushLayer {
                     transform, clip, ..
                 } => {
-                    let own = (shift * *transform).transform_rect_bbox(clip.bounding_box());
-                    let inner = match clips.last().copied().flatten() {
-                        Some(outer) => outer.intersect(own),
-                        None => own,
-                    };
-                    clips.push(Some(inner));
-                    continue;
+                    depth += 1;
+                    BoundsOp::Clip(spatial, transform.transform_rect_bbox(clip.bounding_box()))
                 }
                 DisplayItem::PopLayer => {
-                    clips.pop();
-                    continue;
+                    depth = depth.saturating_sub(1);
+                    BoundsOp::EndClip
                 }
-                _ => {}
-            }
-            let Some(bounds) = painted_bounds(item) else {
-                continue;
+                _ => {
+                    let Some(bounds) = painted_bounds(item) else {
+                        continue;
+                    };
+                    // Unclipped items in the same run always translate together.
+                    // Keep clipped bounds separate so disjoint items can each
+                    // be rejected after their clip moves to its own position.
+                    if depth == 0
+                        && let Some(BoundsOp::Paint(id, area, count)) = operations.last_mut()
+                        && *id == spatial
+                    {
+                        *area = area.union(bounds);
+                        *count += 1;
+                        continue;
+                    }
+                    BoundsOp::Paint(spatial, bounds, 1)
+                }
             };
-            let mut bounds = shift.transform_rect_bbox(bounds);
-            if let Some(clip) = clips.last().copied().flatten() {
-                bounds = bounds.intersect(clip);
-                if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-                    continue;
-                }
+            if operations.len() == limit {
+                return None;
             }
-            match found.iter_mut().find(|(id, _, _)| *id == spatial) {
-                Some((_, count, union)) => {
-                    *count += 1;
-                    *union = union.union(bounds);
-                }
-                None => found.push((spatial, 1, bounds)),
-            }
+            operations.push(operation);
         }
-        found
+        Some(PreparedSpatialBounds {
+            frame: self.frame,
+            operations,
+        })
     }
 
     /// Whether anything in the list moves with something other than the viewport.
@@ -491,17 +548,7 @@ impl DisplayList {
     /// An offset is how far the thing has moved *away*: the page scrolled down by
     /// a hundred has an offset of a hundred, and draws a hundred higher.
     pub fn shift(&self, spatial: SpatialId, offsets: &[kurbo::Vec2]) -> Affine {
-        let Some(offset) = offsets.get(spatial.0 as usize).copied() else {
-            return Affine::IDENTITY;
-        };
-        if offset == kurbo::Vec2::ZERO {
-            return Affine::IDENTITY;
-        }
-        let [a, b, c, d, _, _] = self.frame.as_coeffs();
-        Affine::translate(kurbo::Vec2::new(
-            -(a * offset.x + c * offset.y),
-            -(b * offset.x + d * offset.y),
-        ))
+        spatial_shift(self.frame, spatial, offsets)
     }
 
     /// A copy with `offsets` applied to every item, and nothing left to move.
@@ -685,6 +732,20 @@ impl DisplayList {
             _ => None,
         })
     }
+}
+
+fn spatial_shift(frame: Affine, spatial: SpatialId, offsets: &[kurbo::Vec2]) -> Affine {
+    let Some(offset) = offsets.get(spatial.0 as usize).copied() else {
+        return Affine::IDENTITY;
+    };
+    if offset == kurbo::Vec2::ZERO {
+        return Affine::IDENTITY;
+    }
+    let [a, b, c, d, _, _] = frame.as_coeffs();
+    Affine::translate(kurbo::Vec2::new(
+        -(a * offset.x + c * offset.y),
+        -(b * offset.x + d * offset.y),
+    ))
 }
 
 /// Every pixel `item` can paint, in the coordinates its transform puts it in, or
@@ -872,6 +933,47 @@ mod tests {
     use super::*;
     use kurbo::Shape;
     use peniko::Color;
+
+    #[test]
+    fn prepared_bounds_compress_runs_and_apply_independent_clips() {
+        let fill = |rect: Rect| DisplayItem::Fill {
+            style: Fill::NonZero,
+            transform: Affine::IDENTITY,
+            brush: Brush::Solid(Color::BLACK),
+            brush_transform: None,
+            shape: rect.to_path(0.1),
+        };
+        let mut list = DisplayList::new();
+        list.set_spatial(SpatialId(1));
+        list.push(fill(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        list.push(fill(Rect::new(20.0, 0.0, 30.0, 10.0)));
+        list.set_spatial(SpatialId::VIEWPORT);
+        list.push(DisplayItem::PushLayer {
+            blend: BlendMode::default(),
+            alpha: 1.0,
+            transform: Affine::IDENTITY,
+            clip: Rect::new(0.0, 20.0, 10.0, 30.0).to_path(0.1),
+        });
+        list.set_spatial(SpatialId(2));
+        list.push(fill(Rect::new(0.0, 35.0, 10.0, 45.0)));
+        list.push(fill(Rect::new(30.0, 35.0, 40.0, 45.0)));
+        list.push(DisplayItem::PopLayer);
+        list.transform(Affine::scale(2.0));
+
+        assert!(list.prepare_spatial_bounds(4).is_none());
+        let prepared = list.prepare_spatial_bounds(5).unwrap();
+        assert_eq!(
+            prepared.at(&[
+                kurbo::Vec2::ZERO,
+                kurbo::Vec2::new(0.0, 4.0),
+                kurbo::Vec2::new(0.0, 10.0),
+            ]),
+            vec![
+                (SpatialId(1), 2, Rect::new(0.0, -8.0, 60.0, 12.0)),
+                (SpatialId(2), 1, Rect::new(0.0, 50.0, 20.0, 60.0)),
+            ]
+        );
+    }
 
     fn font(bytes: &'static [u8]) -> FontData {
         FontData::new(peniko::Blob::new(std::sync::Arc::new(bytes)), 0)
