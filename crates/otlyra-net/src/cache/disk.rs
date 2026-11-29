@@ -42,7 +42,7 @@
 //! response the server marked `no-store` never reaches here.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -389,7 +389,10 @@ impl Disk {
         let mut front = vec![0u8; HEADER_READ];
         for entry in listing.flatten() {
             let file = entry.path();
-            if !file.is_file() {
+            if !entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || kind.is_symlink() && file.is_file())
+            {
                 continue;
             }
             match read_header(&file, &mut front) {
@@ -526,39 +529,55 @@ fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Enough for the fixed part and a generous set of headers. An entry whose
 /// headers are longer than this is not indexed, which is rare and safe.
 const HEADER_READ: usize = 64 * 1024;
+const INITIAL_HEADER_READ: usize = 2 * 1024;
 
 /// The address and the body's size, without reading the body.
 ///
 /// `front` is the caller's scratch buffer, reused across a scan.
 fn read_header(file: &Path, front: &mut [u8]) -> Option<(String, usize, SystemTime)> {
-    let mut handle = std::fs::File::open(file).ok()?;
-    let read = handle.read(front).ok()?;
-    let front = &front[..read];
+    let handle = std::fs::File::open(file).ok()?;
+    let metadata = handle.metadata().ok()?;
+    let (url, bytes) = index_header(handle, metadata.len(), front)?;
+    let used = metadata.modified().unwrap_or_else(|_| SystemTime::now());
+    Some((url, bytes, used))
+}
 
-    let mut at = 0;
-    if front.len() < MAGIC.len() || &front[..MAGIC.len()] != MAGIC {
-        return None;
+fn index_header(mut reader: impl Read, file_len: u64, front: &mut [u8]) -> Option<(String, usize)> {
+    let limit = (front.len() as u64).min(file_len) as usize;
+    let mut read = 0;
+    let mut end = INITIAL_HEADER_READ.min(limit);
+    while read < limit {
+        reader.read_exact(&mut front[read..end]).ok()?;
+        if !front[..end].starts_with(MAGIC) {
+            return None;
+        }
+        if let Some((url, body_len, header_len)) = index_fields(&front[..end]) {
+            // Reject both truncated and extra data without reading the body.
+            if (header_len as u64).checked_add(body_len) != Some(file_len) {
+                return None;
+            }
+            return Some((url.to_owned(), usize::try_from(body_len).ok()?));
+        }
+        read = end;
+        end = (end * 2).min(limit);
     }
-    at += MAGIC.len();
-    at += 2 + 1 + 8 * 4;
+    None
+}
+
+fn index_fields(front: &[u8]) -> Option<(&str, u64, usize)> {
+    let mut at = MAGIC.len() + 2 + 1 + 8 * 4;
     let url = take_str(front, &mut at)?;
-    let _final_url = take_str(front, &mut at)?;
-    let _headers = take_pairs(front, &mut at)?;
-    let _varied = take_pairs(front, &mut at)?;
-    let body_len = take_u64(front, &mut at)? as usize;
-
-    let used = handle
-        .metadata()
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .unwrap_or_else(SystemTime::now);
-    // The seek confirms the file really is as long as it claims: a body cut short
-    // by a crash would otherwise be indexed and then served truncated.
-    let end = handle.seek(SeekFrom::End(0)).ok()?;
-    if (at as u64) + (body_len as u64) != end {
-        return None;
+    take_str(front, &mut at)?; // final URL
+    for _ in 0..2 {
+        // Response headers and Vary request headers.
+        let pairs = take_u32(front, &mut at)?;
+        for _ in 0..pairs {
+            take_str(front, &mut at)?;
+            take_str(front, &mut at)?;
+        }
     }
-    Some((url, body_len, used))
+    let body_len = take_u64(front, &mut at)?;
+    Some((url, body_len, at))
 }
 
 fn read_file(file: &Path) -> Option<(String, Stored)> {
@@ -578,12 +597,12 @@ fn read_file(file: &Path) -> Option<(String, Stored)> {
     let date = instant(take_u64(&bytes, &mut at)?);
     let age = Duration::from_secs(take_u64(&bytes, &mut at)?);
 
-    let url = take_str(&bytes, &mut at)?;
-    let final_url = take_str(&bytes, &mut at)?;
+    let url = take_str(&bytes, &mut at)?.to_owned();
+    let final_url = take_str(&bytes, &mut at)?.to_owned();
     let headers = take_pairs(&bytes, &mut at)?;
     let varied = take_pairs(&bytes, &mut at)?;
-    let body_len = take_u64(&bytes, &mut at)? as usize;
-    let body = bytes.get(at..at + body_len)?.to_vec();
+    let body_len = usize::try_from(take_u64(&bytes, &mut at)?).ok()?;
+    let body = bytes.get(at..at.checked_add(body_len)?)?.to_vec();
 
     let times = Times {
         requested,
@@ -663,10 +682,11 @@ fn take_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     Some(u32::from_be_bytes(slice))
 }
 
-fn take_str(bytes: &[u8], at: &mut usize) -> Option<String> {
+fn take_str<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a str> {
     let len = take_u32(bytes, at)? as usize;
-    let text = String::from_utf8(bytes.get(*at..*at + len)?.to_vec()).ok()?;
-    *at += len;
+    let end = at.checked_add(len)?;
+    let text = std::str::from_utf8(bytes.get(*at..end)?).ok()?;
+    *at = end;
     Some(text)
 }
 
@@ -674,7 +694,10 @@ fn take_pairs(bytes: &[u8], at: &mut usize) -> Option<Vec<(String, String)>> {
     let count = take_u32(bytes, at)? as usize;
     let mut pairs = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        pairs.push((take_str(bytes, at)?, take_str(bytes, at)?));
+        pairs.push((
+            take_str(bytes, at)?.to_owned(),
+            take_str(bytes, at)?.to_owned(),
+        ));
     }
     Some(pairs)
 }
@@ -765,6 +788,25 @@ mod tests {
             b"second"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexing_reads_only_the_prefix_needed_for_the_headers() {
+        let url = "https://a.example/image";
+        let mut entry = stored(&vec![0; HEADER_READ * 2], 3600);
+        let mut front = vec![0; HEADER_READ];
+        for (header_bytes, expected_read) in [(10, 2048), (3000, 4096)] {
+            entry
+                .headers
+                .push(("x-extra".into(), "x".repeat(header_bytes)));
+            let bytes = encode(url, &entry);
+            let mut reader = std::io::Cursor::new(bytes.as_slice());
+            assert_eq!(
+                index_header(&mut reader, bytes.len() as u64, &mut front),
+                Some((url.to_owned(), entry.body.len()))
+            );
+            assert_eq!(reader.position(), expected_read);
+        }
     }
 
     #[test]
