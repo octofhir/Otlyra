@@ -41,6 +41,9 @@ pub struct PageScripts {
     /// The browser fires `load` itself, once the document's subresources are
     /// in, rather than when its last script has run.
     hold_load: bool,
+    /// A module finishing its graph cannot fire DOMContentLoaded ahead of
+    /// the parser's external classic defer queue.
+    hold_classic_defer: bool,
     /// What this page's turns write down: whether the document changed, whether
     /// a frame is owed, where the page thinks it is, where it asked to go.
     ///
@@ -139,6 +142,19 @@ impl PageScripts {
         session: std::sync::Arc<crate::storage::StorageArea>,
     ) {
         self.state.set_storage(local, session);
+    }
+
+    /// Use the browser's in-memory IndexedDB store for this document's
+    /// creation origin. `None` withholds IndexedDB from a restricted context.
+    pub fn set_indexed_db(
+        &mut self,
+        store: Option<std::sync::Arc<crate::indexeddb_store::IndexedDbStore>>,
+    ) {
+        match (&mut self.state.indexed_db, store) {
+            (Some(access), Some(store)) => access.store = store,
+            (_, None) => self.state.indexed_db = None,
+            (None, Some(_)) => {}
+        }
     }
 
     /// Set the initial state before any page script runs, without an event.
@@ -340,6 +356,7 @@ impl PageScripts {
             failed: 0,
             mutated: false,
             hold_load: false,
+            hold_classic_defer: false,
             code_cache: None,
             cached_scripts: Vec::new(),
             preparing: std::collections::HashMap::new(),
@@ -436,7 +453,7 @@ impl PageScripts {
         // `DOMContentLoaded`; while any of them waits for its graph, the
         // event waits with it and is fired by the last one to run.
         let modules_hold = self.modules_hold_content_loaded(document);
-        let fire_load_events = fire_load_events && !modules_hold;
+        let fire_load_events = fire_load_events && !modules_hold && !self.hold_classic_defer;
         let Self { host, state, .. } = self;
         let Some(host) = host.as_mut() else {
             return;
@@ -887,6 +904,7 @@ impl ScriptRunner for PageScripts {
 
     fn release_load_event(&mut self, document: &mut Document) {
         self.hold_load = false;
+        self.hold_classic_defer = false;
         PageScripts::document_finished(self, document, true);
     }
 
@@ -908,6 +926,7 @@ impl ScriptRunner for PageScripts {
         // The load events wait for the external scripts when there are any: a
         // page's `DOMContentLoaded` listeners are mostly registered by them, and
         // an event fired before its listener exists is an event nobody heard.
+        self.hold_classic_defer = more_scripts_coming;
         PageScripts::document_finished(self, document, !more_scripts_coming);
     }
 
@@ -1128,7 +1147,9 @@ impl ScriptRunner for PageScripts {
         let viewport = self.state.viewport();
         let clock = self.state.clock();
         let code_cache = self.code_cache.take();
+        let indexed_db = self.state.indexed_db.take();
         *self = Self::build(self.document_url.clone(), self.console.clone());
+        self.state.indexed_db = indexed_db;
         self.state.set_hidden(hidden);
         self.state.set_viewport(viewport);
         self.state.set_clock(clock);
@@ -1139,7 +1160,7 @@ impl ScriptRunner for PageScripts {
 }
 
 /// `text` as a JavaScript string literal.
-fn js_string(text: &str) -> String {
+pub(crate) fn js_string(text: &str) -> String {
     let mut literal = String::with_capacity(text.len() + 2);
     literal.push('"');
     for character in text.chars() {

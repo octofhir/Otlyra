@@ -35,6 +35,7 @@ pub mod appearance;
 pub mod calc;
 pub mod cascade;
 pub mod computed;
+pub mod cssom;
 pub mod grid;
 mod hints;
 pub mod invalidation;

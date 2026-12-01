@@ -162,8 +162,9 @@ impl DocumentRef {
         super::set_current_script(None);
     }
 
-    /// Take the answer to request `id`: `["ok", status, url, count, name,
-    /// value…, body]`, or `["error", why]`, or nothing if none has come.
+    /// Take the answer to request `id`: `["ok", status, url, kind, count,
+    /// name, value…, encoding, body]`, or `["error", why]`, or nothing
+    /// if none has come. For binary bodies each code point carries one byte.
     /// Not part of the platform.
     #[static_method(name = "__fetchTake")]
     fn js_fetch_take(id: f64) -> Option<Vec<String>> {
@@ -174,13 +175,23 @@ impl DocumentRef {
                     "ok".to_owned(),
                     response.status.to_string(),
                     response.url,
+                    response.kind.as_str().to_owned(),
                     response.headers.len().to_string(),
                 ];
                 for (name, value) in response.headers {
                     out.push(name);
                     out.push(value);
                 }
-                out.push(String::from_utf8_lossy(&response.body).into_owned());
+                match String::from_utf8(response.body) {
+                    Ok(text) => {
+                        out.push("utf8".to_owned());
+                        out.push(text);
+                    }
+                    Err(error) => {
+                        out.push("bytes".to_owned());
+                        out.push(error.into_bytes().into_iter().map(char::from).collect());
+                    }
+                }
                 out
             }
             Err(why) => vec!["error".to_owned(), why],
@@ -348,6 +359,65 @@ impl DocumentRef {
     #[static_method(name = "__storageNextEvent")]
     fn js_storage_next_event() -> Option<Vec<String>> {
         super::with_state_value(|state| state.next_storage_event()).flatten()
+    }
+
+    // These are taken by the bootstrap, not exposed to the page. A revision
+    // is passed as a decimal string so it does not round through a JS number.
+    #[static_method(name = "__indexedDbRead")]
+    fn js_indexed_db_read(name: String) -> String {
+        super::with_state(|state| {
+            let Some(access) = &state.indexed_db else {
+                return "null".to_owned();
+            };
+            let (revision, value) = access.store.read(&access.origin, &name);
+            let payload = value
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), crate::page::js_string);
+            format!(r#"{{"revision":"{revision}","value":{payload}}}"#)
+        })
+    }
+
+    #[static_method(name = "__indexedDbCompareAndSwap")]
+    fn js_indexed_db_compare_and_swap(
+        name: String,
+        revision: String,
+        value: Option<String>,
+    ) -> String {
+        use crate::indexeddb_store::IndexedDbError;
+        super::with_state(|state| {
+            let (Some(access), Ok(revision)) = (&state.indexed_db, revision.parse()) else {
+                return "unavailable".to_owned();
+            };
+            match access
+                .store
+                .compare_and_swap(&access.origin, &name, revision, value)
+            {
+                Ok(true) => "ok",
+                Ok(false) => "conflict",
+                Err(IndexedDbError::QuotaExceeded) => "quota",
+                Err(IndexedDbError::InvalidOrigin | IndexedDbError::RevisionExhausted) => {
+                    "unavailable"
+                }
+            }
+            .to_owned()
+        })
+    }
+
+    #[static_method(name = "__indexedDbNames")]
+    fn js_indexed_db_names() -> String {
+        super::with_state(|state| {
+            let Some(access) = &state.indexed_db else {
+                return "null".to_owned();
+            };
+            let names = access
+                .store
+                .names(&access.origin)
+                .iter()
+                .map(|name| crate::page::js_string(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{names}]")
+        })
     }
 
     /// How many nodes the document has made, for the custom element
@@ -575,18 +645,20 @@ impl DocumentRef {
         super::is_hidden()
     }
 
-    /// `"loading"` while the parser is still running, `"complete"` after.
-    ///
-    /// There is no `"interactive"`: the step it names is the one between the
-    /// last byte and the subresources, and we do not run script in it yet.
+    /// `"interactive"` starts at EOF; `"complete"` starts before window load.
     #[getter(name = "readyState")]
     fn js_ready_state(&self) -> Result<String, JsError> {
         // A document script made is complete as soon as it exists.
-        Ok(if super::is_ready() || !self.is_page()? {
-            "complete".to_owned()
+        Ok(if self.is_page()? {
+            super::page_ready_state().to_owned()
         } else {
-            "loading".to_owned()
+            "complete".to_owned()
         })
+    }
+
+    #[static_method(name = "__pageLoadStarting")]
+    fn js_page_load_starting() {
+        super::note_document_complete();
     }
 
     /// Stop a mutation observer observing anything. Not part of the

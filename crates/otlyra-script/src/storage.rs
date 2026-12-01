@@ -16,9 +16,11 @@
 //! documents of its origin can be told with a `storage` event.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 /// How much one origin may keep, in UTF-16 code units of its keys and values.
 pub const QUOTA: usize = 5 * 1024 * 1024;
@@ -72,20 +74,108 @@ const LOG: usize = 1024;
 #[derive(Debug, Default)]
 pub struct StorageArea {
     origins: Mutex<HashMap<String, Items>>,
-    /// The file it is kept in, for an area that outlives the browser.
-    file: Option<PathBuf>,
-    /// Whether it changed since it was last written.
-    dirty: AtomicBool,
+    disk: Option<DiskStorage>,
     /// The changes documents made, newest last.
     log: Mutex<VecDeque<StorageChange>>,
     next: AtomicU64,
 }
 
+#[derive(Debug)]
+struct DiskStorage {
+    path: PathBuf,
+    dirty: Arc<AtomicBool>,
+    writer: Mutex<Option<StorageWriter>>,
+}
+
 impl Drop for StorageArea {
     fn drop(&mut self) {
-        if let Some((path, text)) = self.snapshot() {
-            write_file(&path, &text);
+        let Some(disk) = &self.disk else { return };
+        if let Some(writer) = lock(&disk.writer).take() {
+            // Replace anything still queued with the final state and let the
+            // one in-flight write finish before the final snapshot can land.
+            if writer.finish(self.dirty_snapshot(disk)).is_err() {
+                disk.dirty.store(true, Ordering::Release);
+            }
         }
+        // No worker ever started, or a background write failed. Retry once
+        // here, after the worker joined, so it cannot overwrite this save.
+        if let Some(text) = self.dirty_snapshot(disk)
+            && let Err(error) = write_file(&disk.path, &text)
+        {
+            tracing::warn!(%error, path = %disk.path.display(), "localStorage could not be written");
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Default)]
+struct WriteState {
+    pending: Option<String>,
+    closing: bool,
+}
+
+#[derive(Debug, Default)]
+struct WriteQueue {
+    state: Mutex<WriteState>,
+    ready: Condvar,
+}
+
+#[derive(Debug)]
+struct StorageWriter {
+    queue: Arc<WriteQueue>,
+    thread: JoinHandle<()>,
+}
+
+impl StorageWriter {
+    fn start(
+        path: PathBuf,
+        dirty: Arc<AtomicBool>,
+        mut write: impl FnMut(&Path, &str) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let queue = Arc::new(WriteQueue::default());
+        let work = Arc::clone(&queue);
+        let thread = std::thread::Builder::new()
+            .name("otlyra-storage".to_owned())
+            .spawn(move || loop {
+                let text = work
+                    .ready
+                    .wait_while(lock(&work.state), |state| {
+                        state.pending.is_none() && !state.closing
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .take();
+                let Some(text) = text else { return };
+                if let Err(error) = write(&path, &text) {
+                    // Retry by taking a fresh snapshot, not by re-enqueuing
+                    // this one over a newer save or a site-data clear.
+                    dirty.store(true, Ordering::Release);
+                    tracing::warn!(%error, path = %path.display(), "localStorage could not be written");
+                }
+            })?;
+        Ok(Self { queue, thread })
+    }
+
+    fn save(&self, text: String) {
+        lock(&self.queue.state).pending = Some(text);
+        self.queue.ready.notify_one();
+    }
+
+    fn finish(self, final_snapshot: Option<String>) -> std::thread::Result<()> {
+        {
+            let mut state = lock(&self.queue.state);
+            if let Some(text) = final_snapshot {
+                state.pending = Some(text);
+            }
+            state.closing = true;
+        }
+        self.queue.ready.notify_one();
+        self.thread.join()
     }
 }
 
@@ -125,15 +215,13 @@ fn unescape(text: &str) -> String {
 
 /// Write `text` to `path` whole or not at all: a file half-written when the
 /// browser stopped would lose every origin's items, not just the last.
-fn write_file(path: &std::path::Path, text: &str) {
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let partial = path.with_extension("partial");
-    let written = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
-    if let Err(error) = written {
-        tracing::warn!(%error, path = %path.display(), "localStorage could not be written");
-    }
+    std::fs::write(&partial, text)?;
+    std::fs::rename(&partial, path)
 }
 
 impl StorageArea {
@@ -168,18 +256,19 @@ impl StorageArea {
         }
         Self {
             origins: Mutex::new(origins),
-            file: Some(path),
-            dirty: AtomicBool::new(false),
+            disk: Some(DiskStorage {
+                path,
+                dirty: Arc::default(),
+                writer: Mutex::default(),
+            }),
             log: Mutex::new(VecDeque::new()),
             next: AtomicU64::new(0),
         }
     }
 
-    /// The file and its new text, when the area is kept in one and changed
-    /// since it was last written.
-    fn snapshot(&self) -> Option<(PathBuf, String)> {
-        let path = self.file.clone()?;
-        if !self.dirty.swap(false, Ordering::AcqRel) {
+    /// The latest text, when the area changed or a save must be retried.
+    fn dirty_snapshot(&self, disk: &DiskStorage) -> Option<String> {
+        if !disk.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
         let text = self.with(|origins| {
@@ -198,26 +287,37 @@ impl StorageArea {
             }
             text
         });
-        Some((path, text))
+        Some(text)
     }
 
     /// Write the area back to its file if it changed, on a thread of its own:
     /// the page that changed it is not kept waiting on the disk.
     pub fn flush(&self) {
-        if let Some((path, text)) = self.snapshot() {
-            let spawned = std::thread::Builder::new()
-                .name("otlyra-storage".to_owned())
-                .spawn(move || write_file(&path, &text));
-            if let Err(error) = spawned {
-                tracing::warn!(%error, "localStorage could not be written");
+        let Some(disk) = &self.disk else { return };
+        // Order snapshot publication even if readers call flush concurrently.
+        let mut writer = lock(&disk.writer);
+        let Some(text) = self.dirty_snapshot(disk) else {
+            return;
+        };
+        if writer.is_none() {
+            match StorageWriter::start(disk.path.clone(), Arc::clone(&disk.dirty), write_file) {
+                Ok(started) => *writer = Some(started),
+                Err(error) => {
+                    disk.dirty.store(true, Ordering::Release);
+                    tracing::warn!(%error, "localStorage writer could not be started");
+                    return;
+                }
             }
         }
+        writer.as_ref().expect("storage writer started").save(text);
     }
 
-    /// Whether it changed since it was last written.
+    /// Whether there are changes to queue or a save to retry.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.disk
+            .as_ref()
+            .is_some_and(|disk| disk.dirty.load(Ordering::Acquire))
     }
 
     /// Log a change one document made, for the others of its origin.
@@ -255,8 +355,8 @@ impl StorageArea {
     }
 
     fn changed(&self) {
-        if self.file.is_some() {
-            self.dirty.store(true, Ordering::Release);
+        if let Some(disk) = &self.disk {
+            disk.dirty.store(true, Ordering::Release);
         }
     }
 
@@ -362,6 +462,18 @@ impl StorageArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn storage_path(case: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "otlyra-storage-{case}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ))
+            .join("local-storage.tsv")
+    }
 
     #[test]
     fn items_keep_their_order_and_are_per_origin() {
@@ -384,12 +496,7 @@ mod tests {
 
     #[test]
     fn a_persisted_area_comes_back_from_its_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "otlyra-storage-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let path = directory.join("local-storage.tsv");
+        let path = storage_path("roundtrip");
         let _ = std::fs::remove_file(&path);
         {
             let area = StorageArea::persisted(path.clone());
@@ -407,7 +514,100 @@ mod tests {
         assert_eq!(area.key("https://a.test", 1).as_deref(), Some("second"));
         assert_eq!(area.get("https://b.test", "k").as_deref(), Some("v"));
         assert!(!area.is_dirty(), "nothing changed since it was read");
-        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_clear_on_shutdown_supersedes_stale_in_flight_and_queued_saves() {
+        let path = storage_path("clear");
+        let area = StorageArea::persisted(path.clone());
+        let disk = area.disk.as_ref().unwrap();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (written, written_rx) = mpsc::channel();
+        let mut first = true;
+        let writer =
+            StorageWriter::start(path.clone(), Arc::clone(&disk.dirty), move |path, text| {
+                if std::mem::take(&mut first) {
+                    entered.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                write_file(path, text)?;
+                written.send(text.to_owned()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let queue = Arc::clone(&writer.queue);
+        *lock(&disk.writer) = Some(writer);
+
+        area.set("https://a.test", "token", "in flight").unwrap();
+        area.set("https://b.test", "keep", "untouched").unwrap();
+        area.flush();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        area.set("https://a.test", "token", "queued").unwrap();
+        area.flush();
+        area.forget(|origin| origin == "https://a.test");
+
+        let closing = std::thread::spawn(move || drop(area));
+        let (state, _) = queue
+            .ready
+            .wait_timeout_while(lock(&queue.state), Duration::from_secs(5), |state| {
+                !state.closing
+            })
+            .unwrap();
+        assert!(
+            state.closing,
+            "the final snapshot must be queued before joining"
+        );
+        assert_eq!(
+            state.pending.as_deref(),
+            Some("https://b.test\tkeep\tuntouched\n")
+        );
+        drop(state);
+        release.send(()).unwrap();
+        closing.join().unwrap();
+        let writes: Vec<_> = written_rx.try_iter().collect();
+        assert_eq!(writes.len(), 2, "the superseded save must not land");
+        assert!(writes[0].contains("in flight"));
+        assert_eq!(writes[1], "https://b.test\tkeep\tuntouched\n");
+
+        let reopened = StorageArea::persisted(path.clone());
+        assert_eq!(reopened.get("https://a.test", "token"), None);
+        assert_eq!(
+            reopened.get("https://b.test", "keep").as_deref(),
+            Some("untouched")
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_flush_retries_with_the_current_snapshot() {
+        let path = storage_path("retry");
+        let parent = path.parent().unwrap();
+        let _ = std::fs::remove_dir_all(parent);
+        std::fs::write(parent, "not a directory").unwrap();
+        let area = StorageArea::persisted(path.clone());
+        area.set("https://a.test", "token", "first").unwrap();
+        area.flush();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !area.is_dirty() {
+            assert!(
+                Instant::now() < deadline,
+                "failed save did not restore dirty state"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(parent).unwrap();
+        area.set("https://a.test", "token", "latest").unwrap();
+        area.flush();
+        drop(area);
+
+        let reopened = StorageArea::persisted(path.clone());
+        assert_eq!(
+            reopened.get("https://a.test", "token").as_deref(),
+            Some("latest")
+        );
+        let _ = std::fs::remove_dir_all(parent);
     }
 
     #[test]

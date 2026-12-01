@@ -21,7 +21,9 @@ use crate::clipboard::Clipboard;
 use crate::ui::{BrowserUi, Suggestion, SystemPage, TabLabel, UI_HEIGHT, UiAction};
 use crate::widget::{Described, FocusId};
 
+mod activity;
 mod owner;
+use activity::ActivityRail;
 use owner::{ClipboardState, ContentClipboard, await_surface, content_loop};
 
 use super::frame::{LAYER_CHROME, Scaled, scaled};
@@ -296,6 +298,10 @@ enum Command {
     Frame,
     SurfaceReady(Viewport),
     Visibility(bool),
+    EarlyRenderPresented {
+        tab: TabId,
+        document: u64,
+    },
     Input(Box<Input>),
     Pointer(PointerSlot),
     Files {
@@ -348,6 +354,7 @@ struct Mailbox {
 
 struct Snapshot {
     scene: Option<Scene>,
+    early_render: Option<EarlyRenderMarker>,
     full_damage: bool,
     metadata: Arc<SnapshotMetadata>,
 }
@@ -392,6 +399,7 @@ struct BlankScene {
     geometry: ContentGeometry,
     theme: crate::widget::theme::Theme,
     error: Option<String>,
+    loading: bool,
     list: Arc<DisplayList>,
 }
 
@@ -399,6 +407,20 @@ struct ContentFrame {
     tab: Option<TabId>,
     geometry: ContentGeometry,
     layers: Vec<(LayerId, u64, LayerRect)>,
+    early_render: Option<EarlyRenderMarker>,
+}
+
+#[derive(Clone, Copy)]
+struct EarlyRenderMarker {
+    tab: TabId,
+    document: u64,
+    serial: u64,
+}
+
+impl EarlyRenderMarker {
+    fn identity(self) -> (TabId, u64) {
+        (self.tab, self.document)
+    }
 }
 
 /// One device-aligned boundary for layout, painting, input and accessibility.
@@ -460,6 +482,9 @@ pub struct WindowBrowser {
     labels: Arc<[TabLabel]>,
     active: usize,
     pending: VecDeque<(u64, Intent)>,
+    /// Starts/stops the chrome feedback before the content owner can answer.
+    /// An acknowledgment retires the hint, leaving the owner's loading state.
+    navigation_hints: HashMap<TabId, (u64, bool)>,
     serial: u64,
     focus_serial: u64,
     clipboard_serial: u64,
@@ -473,6 +498,7 @@ pub struct WindowBrowser {
     geometry: ContentGeometry,
     chrome_device: Option<Scaled>,
     chrome_epoch: u64,
+    activity_rail: ActivityRail,
     sidebar_device: Option<Scaled>,
     sidebar_epoch: u64,
     mark: Option<otlyra_gfx::peniko::ImageData>,
@@ -482,6 +508,7 @@ pub struct WindowBrowser {
     scene_device: HashMap<(TabId, LayerId), Option<PlacedList>>,
     composed_content: Option<ContentFrame>,
     presented_content: Option<(TabId, ContentGeometry)>,
+    last_early_render_ack: Option<(TabId, u64)>,
     invalidated: HashMap<TabId, u64>,
     accessibility_dirty: bool,
     accessibility_tree: crate::a11y::WindowTree,
@@ -489,6 +516,7 @@ pub struct WindowBrowser {
     placeholder_document: Option<(TabId, Option<u64>, String, Arc<accesskit::TreeUpdate>)>,
     visible_dirty: bool,
     window_visible: bool,
+    native_visibility_known: bool,
     first_content_received: bool,
     first_content_composed: bool,
     frame_has_content: bool,
@@ -643,6 +671,7 @@ impl WindowBrowser {
                     clipboard,
                     viewport,
                     queued,
+                    native_surface,
                 );
             })?;
         let (tabs, active, mark, window_visible, chrome) =
@@ -660,6 +689,7 @@ impl WindowBrowser {
         }
         let snapshot = Snapshot {
             scene: None,
+            early_render: None,
             full_damage: false,
             metadata: Arc::new(SnapshotMetadata {
                 serial: 0,
@@ -707,6 +737,7 @@ impl WindowBrowser {
             labels,
             active,
             pending: VecDeque::new(),
+            navigation_hints: HashMap::new(),
             serial: 0,
             focus_serial: 0,
             clipboard_serial: 0,
@@ -718,6 +749,7 @@ impl WindowBrowser {
             geometry: ContentGeometry::new(viewport, 0.0),
             chrome_device: None,
             chrome_epoch: 0,
+            activity_rail: ActivityRail::default(),
             sidebar_device: None,
             sidebar_epoch: 0,
             mark,
@@ -727,6 +759,7 @@ impl WindowBrowser {
             scene_device: HashMap::new(),
             composed_content: None,
             presented_content: None,
+            last_early_render_ack: None,
             invalidated: HashMap::new(),
             accessibility_dirty: true,
             accessibility_tree: Default::default(),
@@ -734,6 +767,7 @@ impl WindowBrowser {
             placeholder_document: None,
             visible_dirty: true,
             window_visible,
+            native_visibility_known: !native_surface,
             first_content_received: false,
             first_content_composed: false,
             frame_has_content: false,
@@ -941,6 +975,10 @@ impl WindowBrowser {
                 self.labels = tab_labels(&self.tabs);
             }
             if old_active != self.tabs[self.active].id {
+                self.snapshot.early_render = None;
+                if let Some(frame) = &mut self.composed_content {
+                    frame.early_render = None;
+                }
                 self.ui.dismiss_popup();
                 self.ui.close_find();
                 self.ui.address.set_text(self.tabs[self.active].url.clone());
@@ -971,7 +1009,23 @@ impl WindowBrowser {
             }
             _ => {}
         }
+        let tab = &self.tabs[self.active];
+        let hint = match &action {
+            UiAction::Navigate(url) | UiAction::NavigateInNewTab(url) => {
+                self.ui.address.set_text(url);
+                Some(!url.trim().is_empty() && SystemPage::from_url(url).is_none())
+            }
+            UiAction::Reload if !tab.url.is_empty() && tab.system.is_none() => Some(true),
+            UiAction::Back if tab.can_go_back() => Some(true),
+            UiAction::Forward if tab.can_go_forward() => Some(true),
+            UiAction::Stop => Some(false),
+            _ => None,
+        };
+        let id = tab.id;
         self.send(intent, action.clone(), None, true, None);
+        if let Some(loading) = hint {
+            self.navigation_hints.insert(id, (self.serial, loading));
+        }
         if matches!(action, UiAction::Context(_)) || self.ui.context_menu().is_none() {
             self.dismiss_content_menu();
         }
@@ -991,6 +1045,28 @@ impl WindowBrowser {
             self.scenes.remove(&tab);
         }
         self.refresh_suggestions();
+    }
+
+    fn active_navigation_loading(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        self.navigation_hints
+            .get(&tab.id)
+            .map_or(tab.loading, |(_, loading)| *loading)
+    }
+
+    fn can_ack_early_render(&self, marker: EarlyRenderMarker) -> bool {
+        self.window_visible
+            && self.native_visibility_known
+            && self.tabs[self.active].id == marker.tab
+            && self.last_early_render_ack != Some(marker.identity())
+            && self
+                .invalidated
+                .get(&marker.tab)
+                .is_none_or(|serial| marker.serial >= *serial)
+            && self
+                .navigation_hints
+                .get(&marker.tab)
+                .is_none_or(|(serial, _)| marker.serial >= *serial)
     }
 
     fn refresh_suggestions(&mut self) {
@@ -1017,6 +1093,7 @@ impl WindowBrowser {
     fn receive(&mut self) {
         let latest = self.mailbox.lock().unwrap().latest.take();
         if let Some(mut snapshot) = latest {
+            let was_loading = self.active_navigation_loading();
             let tab = snapshot.tabs[snapshot.active].id;
             self.visible_dirty |= self.snapshot.theme != snapshot.theme
                 || self.snapshot.active != snapshot.active
@@ -1051,7 +1128,16 @@ impl WindowBrowser {
                     *id != tab || scene.layers.iter().any(|entry| entry.id == *layer)
                 });
                 self.scenes.insert(tab, (snapshot.viewport, scene));
+            } else {
+                // A dropped scene must not mark the older retained pixels.
+                snapshot.early_render = None;
             }
+            if !self.window_visible {
+                snapshot.early_render = None;
+            }
+            self.visible_dirty |= self.tabs[self.active].id == tab
+                && self.snapshot.early_render.map(EarlyRenderMarker::identity)
+                    != snapshot.early_render.map(EarlyRenderMarker::identity);
             let pending_before = self.pending.len();
             self.pending.retain(|(serial, _)| *serial > snapshot.serial);
             if !Arc::ptr_eq(&self.snapshot.tabs, &snapshot.tabs)
@@ -1078,6 +1164,10 @@ impl WindowBrowser {
                 .retain(|(id, _), _| self.tabs.iter().any(|tab| tab.id == *id));
             self.invalidated
                 .retain(|id, _| self.tabs.iter().any(|tab| tab.id == *id));
+            self.navigation_hints.retain(|id, (serial, _)| {
+                *serial > snapshot.serial && self.tabs.iter().any(|tab| tab.id == *id)
+            });
+            self.visible_dirty |= was_loading != self.active_navigation_loading();
             self.ui.set_theme(snapshot.theme.clone());
             if snapshot.serial >= self.focus_serial {
                 let entering = !self.chrome_focused && snapshot.chrome_focused;
@@ -1324,7 +1414,9 @@ impl Painter for WindowBrowser {
         if (self.tabs[self.active].id == self.snapshot.tabs[self.snapshot.active].id
             && self.snapshot.window_visible
             && self.snapshot.next == FrameRequest::Vsync)
-            || self.ui.sidebar_spinner_animates() && self.tabs.iter().any(|tab| tab.loading)
+            || self.interface
+                && self.ui.sidebar_spinner_animates()
+                && (self.active_navigation_loading() || self.tabs.iter().any(|tab| tab.loading))
         {
             FrameRequest::Vsync
         } else {
@@ -1349,10 +1441,20 @@ impl Painter for WindowBrowser {
         self.accessibility_dirty = true;
         match event {
             PlatformEvent::VisibilityChanged(visible) => {
-                if self.window_visible != visible {
+                // At launch SurfaceReady precedes the native show request.
+                // Forward the initial confirmation, even when our initial
+                // logical visibility already matches it.
+                if self.window_visible != visible || !self.native_visibility_known {
+                    self.native_visibility_known = true;
                     self.window_visible = visible;
                     self.visible_dirty = true;
                     self.pointer_slot = None;
+                    if !visible {
+                        self.snapshot.early_render = None;
+                        if let Some(frame) = &mut self.composed_content {
+                            frame.early_render = None;
+                        }
+                    }
                     let _ = self.sender.send(Command::Visibility(visible));
                 }
             }
@@ -1704,6 +1806,23 @@ impl Painter for WindowBrowser {
         if !presented {
             return;
         }
+        if let Some(marker) = frame.early_render
+            && self.can_ack_early_render(marker)
+            && self.snapshot.early_render.map(EarlyRenderMarker::identity)
+                == Some(marker.identity())
+            && self.mailbox.lock().unwrap().viewport == frame.geometry.viewport()
+            && self
+                .sender
+                .send(Command::EarlyRenderPresented {
+                    tab: marker.tab,
+                    document: marker.document,
+                })
+                .is_ok()
+        {
+            self.last_early_render_ack = Some(marker.identity());
+            tracing::debug!(target: "page.timing", tab = marker.tab.0, document = marker.document,
+                "early page presentation reported");
+        }
         self.presented_content = frame.tab.map(|tab| (tab, frame.geometry));
         if let Some(tab) = frame.tab
             && let Some((viewport, scene)) = self.scenes.get_mut(&tab)
@@ -1738,6 +1857,7 @@ impl Painter for WindowBrowser {
         }
         self.geometry = geometry;
         let content = geometry.viewport();
+        let navigation_loading = self.active_navigation_loading();
         self.frame_has_content = self.scenes.contains_key(&self.tabs[self.active].id);
         if !self.first_content_composed && self.frame_has_content {
             if let Some(trace) = &self.mailbox.lock().unwrap().startup {
@@ -1778,9 +1898,15 @@ impl Painter for WindowBrowser {
                 layer.dirty = None;
             }
         }
+        let early_render = self.snapshot.early_render.filter(|marker| {
+            self.can_ack_early_render(*marker)
+                && self.snapshot.viewport == content
+                && layers.iter().any(is_early_render_page_layer)
+        });
         self.composed_content = Some(ContentFrame {
             tab: self.frame_has_content.then_some(tab_id),
             geometry,
+            early_render,
             // Acknowledgements describe the source scene, not its shifted copy.
             layers: self
                 .scenes
@@ -1796,27 +1922,43 @@ impl Painter for WindowBrowser {
                 .unwrap_or_default(),
         });
         if layers.is_empty() {
-            let error = self.tabs[self.active].error.clone();
+            let error = if navigation_loading {
+                None
+            } else {
+                self.tabs[self.active].error.clone()
+            };
             if self.blank.as_ref().is_none_or(|cached| {
                 cached.geometry != geometry
                     || cached.theme != self.snapshot.theme
                     || cached.error != error
+                    || cached.loading != navigation_loading
             }) {
                 let mut list = DisplayList::new();
-                crate::ui::paint_blank_page(
-                    &mut list,
-                    &self.snapshot.theme,
-                    content.logical_width(),
-                    content.logical_height(),
-                    error.as_deref(),
-                    self.mark.as_ref(),
-                    &mut self.text,
-                );
+                if navigation_loading && self.interface {
+                    crate::ui::paint_waiting_page(
+                        &mut list,
+                        &self.snapshot.theme,
+                        content.logical_width(),
+                        content.logical_height(),
+                        &mut self.text,
+                    );
+                } else {
+                    crate::ui::paint_blank_page(
+                        &mut list,
+                        &self.snapshot.theme,
+                        content.logical_width(),
+                        content.logical_height(),
+                        error.as_deref(),
+                        self.mark.as_ref(),
+                        &mut self.text,
+                    );
+                }
                 list.transform(geometry.transform(viewport.scale_factor));
                 self.blank = Some(BlankScene {
                     geometry,
                     theme: self.snapshot.theme.clone(),
                     error,
+                    loading: navigation_loading,
                     list: Arc::new(list),
                 });
                 self.blank_epoch = self.blank_epoch.wrapping_add(1);
@@ -1844,11 +1986,14 @@ impl Painter for WindowBrowser {
         }
         if self.interface {
             let tab = &self.tabs[self.active];
-            let spinner = self
-                .labels
-                .iter()
-                .any(|tab| tab.loading)
-                .then(|| self.started.elapsed().as_secs_f32() * 4.0);
+            let animated = self.ui.sidebar_spinner_animates();
+            let spinner = self.labels.iter().any(|tab| tab.loading).then(|| {
+                if animated {
+                    self.started.elapsed().as_secs_f32() * 4.0
+                } else {
+                    0.0
+                }
+            });
             let logical = self.ui.build_display_list_with_tabs(
                 viewport.logical_width(),
                 viewport.logical_height(),
@@ -1856,6 +2001,7 @@ impl Painter for WindowBrowser {
                 self.active,
                 (tab.can_go_back(), tab.can_go_forward()),
                 spinner,
+                navigation_loading,
                 &mut self.text,
             );
             if self.chrome_device.as_ref().is_none_or(|(old, scale, _)| {
@@ -1914,6 +2060,28 @@ impl Painter for WindowBrowser {
                 background: None,
                 dirty: None,
             });
+            // A popup can cross the toolbar boundary. The strip stays under
+            // its UI chrome rather than drawing over entries in the popup.
+            if navigation_loading && !overlay {
+                let bottom =
+                    ((UI_HEIGHT * viewport.scale_factor).round() as u32).min(viewport.height);
+                let height = ((2.0 * viewport.scale_factor).round() as u32)
+                    .max(1)
+                    .min(bottom);
+                if let Some(layer) = self.activity_rail.layer(
+                    LayerRect {
+                        x: geometry.left,
+                        y: bottom - height,
+                        width: content.width,
+                        height,
+                    },
+                    animated.then(|| self.started.elapsed().as_secs_f64()),
+                    self.ui.theme.accent,
+                    self.ui.theme.selection,
+                ) {
+                    layers.push(layer);
+                }
+            }
         }
         Some(Scene { layers })
     }
@@ -1924,6 +2092,12 @@ impl Painter for WindowBrowser {
             otlyra_gfx::render_scrolled(&layer.list, target, &layer.offsets);
         }
     }
+}
+
+fn is_early_render_page_layer(layer: &SceneLayer) -> bool {
+    layer.id == LayerId(super::frame::LAYER_PAGE)
+        && !layer.rect.is_empty()
+        && !layer.list.is_empty()
 }
 
 fn copy_layer(

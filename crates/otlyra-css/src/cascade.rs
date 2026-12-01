@@ -1238,7 +1238,7 @@ fn has_placeholder(document: &Document, node: NodeId) -> bool {
 /// whose invalidation is a whole restyle, which is what a change to the tree
 /// gets anyway. Container queries stay off: they ask layout a question in the
 /// middle of the cascade.
-fn enable_features() {
+pub(crate) fn enable_features() {
     use std::sync::Once;
 
     static ONCE: Once = Once::new();

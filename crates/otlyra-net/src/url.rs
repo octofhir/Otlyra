@@ -14,13 +14,14 @@ const NAVIGABLE: [&str; 3] = ["http", "https", "file"];
 /// Schemes this crate will fetch over the network.
 const FETCHABLE: [&str; 2] = ["http", "https"];
 
-/// The bytes a `data:` URL carries, and what it says they are.
+/// The bytes a `data:` URL carries and its serialized Content-Type.
 ///
 /// A resource written into the page rather than fetched — an icon inside a
 /// stylesheet, a tiny image inside the markup — and one of the most common things
 /// on the web that is not a request. The shape is
 /// `data:[<type>][;charset=…][;base64],<payload>`: the payload is percent-encoded
-/// text unless `;base64` says otherwise, and an absent type means `text/plain`.
+/// text unless `;base64` says otherwise. The default type is
+/// `text/plain;charset=US-ASCII` (Fetch §6).
 ///
 /// `None` when the URL is not a `data:` one or is malformed, which is what a
 /// browser treats as a resource that failed to load.
@@ -29,37 +30,63 @@ pub fn read_data_url(url: &Url) -> Option<(String, Vec<u8>)> {
         return None;
     }
 
-    // `Url` keeps everything after the scheme as the path for an opaque scheme,
-    // and the payload may itself contain commas — so the *first* comma is the one
-    // that separates the two.
-    let rest = url.path();
-    let (meta, payload) = rest.split_once(',')?;
+    // The URL processor serializes without the fragment, but includes the
+    // query as part of the payload. Only the first comma is a delimiter.
+    let rest = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    let (metadata, payload) = rest.split_once(',')?;
+    let metadata = metadata.trim_ascii();
+    let base64_type = metadata.rsplit_once(';').filter(|(_, suffix)| {
+        suffix
+            .trim_start_matches(' ')
+            .eq_ignore_ascii_case("base64")
+    });
+    let content_type = data_content_type(base64_type.map_or(metadata, |(mime, _)| mime));
+    let bytes = percent_encoding::percent_decode_str(payload);
 
-    let base64 = meta
-        .rsplit(';')
-        .next()
-        .is_some_and(|last| last.eq_ignore_ascii_case("base64"));
-    let kind = meta.split(';').next().unwrap_or_default();
-    let kind = if kind.is_empty() {
-        "text/plain".to_owned()
-    } else {
-        kind.to_ascii_lowercase()
-    };
-
-    let bytes = if base64 {
+    let bytes = if base64_type.is_some() {
         use base64::Engine as _;
-        // Whitespace is legal in a base64 payload written across lines, and the
-        // padding is optional in the wild.
-        let payload: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        base64::engine::general_purpose::STANDARD
-            .decode(&payload)
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&payload))
+        use base64::alphabet::STANDARD;
+        use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+        let payload: Vec<u8> = bytes.filter(|&b| !b.is_ascii_whitespace()).collect();
+        let config = GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true);
+        GeneralPurpose::new(&STANDARD, config)
+            .decode(payload)
             .ok()?
     } else {
-        percent_encoding::percent_decode_str(payload).collect()
+        bytes.collect()
     };
 
-    Some((kind, bytes))
+    Some((content_type, bytes))
+}
+
+fn data_content_type(metadata: &str) -> String {
+    let metadata = metadata.trim_ascii();
+    let (essence, parameters) = metadata.split_once(';').unwrap_or((metadata, ""));
+    let token = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*-+.^_`|~".contains(&b))
+    };
+    let essence = essence.trim_ascii_end();
+    let mut content_type = if metadata.starts_with(';') {
+        "text/plain".to_owned()
+    } else if essence
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+    {
+        essence.to_ascii_lowercase()
+    } else {
+        return "text/plain;charset=US-ASCII".to_owned();
+    };
+    if !parameters.is_empty() {
+        content_type.push(';');
+        content_type.push_str(parameters);
+    }
+    content_type
 }
 
 /// Resolve user input to an absolute URL.
@@ -167,13 +194,28 @@ mod data_url_tests {
         let commas =
             Url::parse("data:image/svg+xml;charset=utf8,%3Csvg%20a='1,2'%3E").expect("parses");
         let (kind, bytes) = read_data_url(&commas).expect("a data url");
-        assert_eq!(kind, "image/svg+xml");
+        assert_eq!(kind, "image/svg+xml;charset=utf8");
         assert_eq!(String::from_utf8_lossy(&bytes), "<svg a='1,2'>");
 
         // No type at all is text, and something that is not a data URL is nothing.
         let bare = Url::parse("data:,x").expect("parses");
-        assert_eq!(read_data_url(&bare).expect("a data url").0, "text/plain");
+        assert_eq!(
+            read_data_url(&bare).expect("a data url").0,
+            "text/plain;charset=US-ASCII"
+        );
         assert!(read_data_url(&Url::parse("https://x.test/").expect("parses")).is_none());
+    }
+
+    #[test]
+    fn data_payloads_keep_queries_and_decode_percent_encoded_base64() {
+        let read = |input| read_data_url(&Url::parse(input).unwrap());
+        assert_eq!(read("data:,left?right#fragment").unwrap().1, b"left?right");
+        assert_eq!(
+            read("data:;charset=UTF-8; base64,%2Fw%3D%3D").unwrap(),
+            ("text/plain;charset=UTF-8".to_owned(), vec![255])
+        );
+        assert!(read("data:broken").is_none());
+        assert!(read("data:;base64,%%%").is_none());
     }
 }
 

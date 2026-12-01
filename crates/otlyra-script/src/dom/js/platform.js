@@ -201,6 +201,7 @@ defineGlobal('__otlyraFlushDeferred', function __otlyraFlushDeferred(fireLoadEve
   if (due.length > 0) {
     for (const [target, type, bubbles] of due) {
       try {
+        if (type === 'load') nativePageLoadStarting();
         target.dispatchEvent(new Event(type, { bubbles }));
       } catch (error) {
         console.error(error);
@@ -831,6 +832,7 @@ const INPUT_EVENTS = {
   beforeinput: [InputEvent, true, true],
   input: [InputEvent, true, false],
   change: [Event, true, false],
+  invalid: [Event, false, true],
   submit: [SubmitEvent, true, true],
   scroll: [Event, true, false],
   load: [Event, false, false],

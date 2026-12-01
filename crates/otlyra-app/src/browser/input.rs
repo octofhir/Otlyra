@@ -66,7 +66,7 @@ impl Browser {
         }
         // A list that is showing owns the keys that walk it, and the one that puts
         // it away.
-        if let Some(page) = self.active_page_mut() {
+        if let Some(page) = self.keyboard_page_mut() {
             match key {
                 Key::Escape if page.is_open() => return page.close_open(),
                 Key::Enter if page.is_open() => return page.accept_open(),
@@ -76,7 +76,7 @@ impl Browser {
         }
         // A slider takes the keys that move it before anything else looks at
         // them: an arrow on a focused slider is a step, not a scroll.
-        if let Some(page) = self.active_page_mut() {
+        if let Some(page) = self.keyboard_page_mut() {
             use crate::page::SliderMotion;
             let motion = match key {
                 Key::Left | Key::Down => Some(SliderMotion::Down),
@@ -103,24 +103,28 @@ impl Browser {
             Key::End => EditAction::End,
             _ => return false,
         };
-        self.active_page_mut()
+        self.keyboard_page_mut()
             .is_some_and(|page| page.edit_text(action, extend))
     }
 
     /// Editing accelerators belong to a field while that field holds the caret.
     pub(super) fn page_clipboard_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
-        if !modifiers.is_accelerator() || !self.active_page().is_some_and(PageScene::editing_text) {
+        if !modifiers.is_accelerator() || !self.keyboard_page().is_some_and(PageScene::editing_text)
+        {
             return false;
         }
         match key {
             Key::Character('a') => {
-                self.active_page_mut().unwrap().select_all();
+                self.keyboard_page_mut().unwrap().select_all();
             }
             Key::Character('c' | 'x') => {
-                if let Some(text) = self.active_page().and_then(PageScene::selected_field_text) {
+                if let Some(text) = self
+                    .keyboard_page()
+                    .and_then(PageScene::selected_field_text)
+                {
                     self.clipboard.write(text);
                     if key == Key::Character('x') {
-                        self.active_page_mut()
+                        self.keyboard_page_mut()
                             .unwrap()
                             .edit_text(crate::page::EditAction::Delete, false);
                     }
@@ -128,7 +132,7 @@ impl Browser {
             }
             Key::Character('v') => {
                 if let Some(text) = self.clipboard.read() {
-                    self.active_page_mut().unwrap().paste_text(&text);
+                    self.keyboard_page_mut().unwrap().paste_text(&text);
                 }
             }
             _ => return false,
@@ -217,6 +221,7 @@ impl Browser {
         node: otlyra_platform::accesskit::NodeId,
         action: otlyra_platform::AccessibilityAction,
     ) {
+        self.clear_frame_keyboard();
         let Some(page) = self.active_page_mut() else {
             return;
         };
@@ -324,6 +329,7 @@ impl Browser {
     /// nothing to hand it to, so the chrome keeps it and wraps within itself,
     /// which is what it did before there was anywhere else for it to go.
     pub(super) fn hand_keyboard_to_the_page(&mut self, forward: bool) {
+        self.clear_frame_keyboard();
         let entered = self.tabs[self.active].system.is_none()
             && self.active_page_mut().is_some_and(|page| {
                 // From the end the reader is coming in at, which is what
@@ -480,9 +486,205 @@ pub(super) struct PagePress {
     tab: super::TabId,
     target: otlyra_dom::NodeId,
     clicks: u32,
+    /// Which painted frame document accepted the press, if this was embedded.
+    frame_generation: Option<u64>,
     /// The link under the press, followed only by an uncancelled click that
     /// lands on the same one.
     link: Option<String>,
+}
+
+/// A frame's visual hit and the coordinates of the point inside its document.
+pub(in crate::browser) struct FrameHit {
+    pub(in crate::browser) id: super::TabId,
+    pub(in crate::browser) generation: u64,
+    pub(in crate::browser) x: f64,
+    pub(in crate::browser) y: f64,
+}
+
+/// An embedded document owns keys independently of the top document. None
+/// for `generation` is a deliberately inert frame, not permission to fall
+/// back to the top document or to the previously focused child.
+#[derive(Clone, Copy)]
+pub(super) struct FrameKeyboard {
+    parent: super::TabId,
+    child: super::TabId,
+    generation: Option<u64>,
+}
+
+impl Browser {
+    pub(super) fn frame_owns_keyboard(&self) -> bool {
+        self.frame_keyboard
+            .is_some_and(|frame| frame.parent == self.active_id())
+    }
+
+    pub(super) fn keyboard_frame_id(&self) -> Option<super::TabId> {
+        let frame = self.frame_keyboard?;
+        if frame.parent != self.active_id() {
+            return None;
+        }
+        self.world
+            .accepts_frame_input(frame.parent, frame.child, frame.generation?)
+            .then_some(frame.child)
+    }
+
+    fn keyboard_tab(&self) -> Option<super::TabId> {
+        if self.frame_owns_keyboard() {
+            self.keyboard_frame_id()
+        } else {
+            Some(self.active_id())
+        }
+    }
+
+    fn keyboard_page(&self) -> Option<&PageScene> {
+        self.world.page(self.keyboard_tab()?)
+    }
+
+    pub(super) fn keyboard_page_mut(&mut self) -> Option<&mut PageScene> {
+        self.world.page_mut(self.keyboard_tab()?)
+    }
+
+    pub(super) fn clear_frame_keyboard(&mut self) {
+        if let Some(id) = self.keyboard_frame_id() {
+            self.flush_keyup();
+            if let Some(page) = self.world.page_mut(id) {
+                page.blur();
+            }
+            // Keep the frame identity while telling its own document the
+            // field lost focus; never send that event to a replacement.
+            self.sync_page_focus();
+        }
+        self.frame_keyboard = None;
+    }
+
+    /// The frame visually under the pointer, before considering its origin.
+    fn pointer_frame(&self) -> Option<FrameHit> {
+        let (x, y, element) = self.page_point()?;
+        self.world
+            .frame_hit(self.active_id(), element, x, y + f64::from(self.page_top()))
+    }
+
+    fn frame_target(&self, hit: &FrameHit) -> Option<otlyra_dom::NodeId> {
+        if !self
+            .world
+            .accepts_frame_input(self.active_id(), hit.id, hit.generation)
+        {
+            return None;
+        }
+        let page = self.world.page(hit.id)?;
+        let target = page
+            .element_at(hit.x, hit.y)
+            .or_else(|| page.body_element())?;
+        // A nested browsing context is not another element the outer child
+        // receives input for. That context has no input route in this slice.
+        self.world
+            .frame_hit(hit.id, target, hit.x, hit.y)
+            .is_none()
+            .then_some(target)
+    }
+
+    /// Route a real press on the picture into its own document. The top-level
+    /// hit only identifies the embedding element; its scripts do not hear it.
+    pub(super) fn frame_pointer_pressed(&mut self, clicks: u32) -> bool {
+        let Some(hit) = self.pointer_frame() else {
+            self.clear_frame_keyboard();
+            return false;
+        };
+        self.flush_keyup();
+        self.page_press = None;
+        let target = self.frame_target(&hit);
+        let already_here = self.keyboard_frame_id() == Some(hit.id) && target.is_some();
+        if !already_here {
+            self.clear_frame_keyboard();
+            if let Some(page) = self.active_page_mut() {
+                page.blur();
+            }
+        }
+        self.frame_keyboard = Some(FrameKeyboard {
+            parent: self.active_id(),
+            child: hit.id,
+            generation: target.map(|_| hit.generation),
+        });
+        let Some(target) = target else {
+            return true;
+        };
+        self.page_press = Some(PagePress {
+            tab: hit.id,
+            target,
+            clicks,
+            frame_generation: Some(hit.generation),
+            link: None,
+        });
+        self.sync_world();
+        let init = Self::pointer_init(hit.x, hit.y, 1, clicks);
+        self.world
+            .dispatch_input(hit.id, target, "pointerdown", &init);
+        if self.keyboard_frame_id() != Some(hit.id) {
+            self.apply_world_events();
+            return true;
+        }
+        let cancelled = self
+            .world
+            .dispatch_input(hit.id, target, "mousedown", &init);
+        // Only the text field's own focus and caret are default actions here.
+        // Never follow a child link, submit its form, or open a file dialogue
+        // as if the control were a part of the top document.
+        if !cancelled
+            && self.keyboard_frame_id() == Some(hit.id)
+            && let Some(page) = self.world.page_mut(hit.id)
+        {
+            page.clear_selection();
+            if page.text_entry_under(hit.x, hit.y) {
+                page.pointer_pressed_times(hit.x, hit.y, clicks);
+            } else {
+                page.blur();
+            }
+        }
+        self.apply_world_events();
+        true
+    }
+
+    /// Release only into the child whose document accepted the press.
+    pub(super) fn frame_pointer_released(&mut self) -> bool {
+        if !self.frame_owns_keyboard() {
+            return false;
+        }
+        let Some(press) = self.page_press.take() else {
+            return true;
+        };
+        if press.frame_generation.is_none() || self.keyboard_frame_id() != Some(press.tab) {
+            return true;
+        }
+        let hit = self
+            .pointer_frame()
+            .filter(|hit| hit.id == press.tab && Some(hit.generation) == press.frame_generation);
+        let target = hit.as_ref().and_then(|hit| self.frame_target(hit));
+        let (x, y) = hit.map_or((0.0, 0.0), |hit| (hit.x, hit.y));
+        let init = Self::pointer_init(x, y, 0, press.clicks);
+        let up = target.unwrap_or(press.target);
+        self.sync_world();
+        self.world.dispatch_input(press.tab, up, "pointerup", &init);
+        if self.keyboard_frame_id() == Some(press.tab) {
+            self.world.dispatch_input(press.tab, up, "mouseup", &init);
+        }
+        if self.keyboard_frame_id() == Some(press.tab) {
+            if let Some(clicked) = target.and_then(|node| {
+                self.world
+                    .page(press.tab)?
+                    .common_ancestor(press.target, node)
+            }) {
+                self.world
+                    .dispatch_input(press.tab, clicked, "click", &init);
+            }
+            if self.keyboard_frame_id() == Some(press.tab)
+                && let Some(page) = self.world.page_mut(press.tab)
+            {
+                // End text selection even if the pointer left the child.
+                page.pointer_cancelled();
+            }
+        }
+        self.apply_world_events();
+        true
+    }
 }
 
 impl Browser {
@@ -534,6 +736,7 @@ impl Browser {
             tab,
             target,
             clicks,
+            frame_generation: None,
             link: self.link_under_pointer(),
         });
         self.sync_world();
@@ -675,10 +878,11 @@ impl Browser {
         if self.keyboard_surface != SURFACE_PAGE || self.tabs[self.active].system.is_some() {
             return None;
         }
-        let page = self.page(self.active)?;
+        let tab = self.keyboard_tab()?;
+        let page = self.world.page(tab)?;
         let node = page.focused_element()?;
         let value = page.focused_value()?.to_owned();
-        Some((self.tabs[self.active].id, node, value))
+        Some((tab, node, value))
     }
 
     /// Tell the active page about a key before the browser acts on it, and
@@ -693,9 +897,12 @@ impl Browser {
         {
             return false;
         }
-        let tab = self.tabs[self.active].id;
+        let Some(tab) = self.keyboard_tab() else {
+            return false;
+        };
         let Some(target) = self
-            .page(self.active)
+            .world
+            .page(tab)
             .and_then(|page| page.focused_element().or_else(|| page.body_element()))
         else {
             return false;
@@ -770,6 +977,11 @@ impl Browser {
     /// Send the `keyup` the last `keydown` is owed, if it still is.
     pub(super) fn flush_keyup(&mut self) {
         if let Some((tab, target, init)) = self.pending_keyup.take() {
+            if !self.tabs.iter().any(|candidate| candidate.id == tab)
+                && self.keyboard_frame_id() != Some(tab)
+            {
+                return;
+            }
             self.sync_world();
             self.world.dispatch_input(tab, target, "keyup", &init);
             self.apply_world_events();
@@ -784,13 +996,13 @@ impl Browser {
         if tab.system.is_some() {
             return None;
         }
-        let node = self.page(self.active)?.focused_element()?;
-        Some((tab.id, node))
+        let focused = self.keyboard_tab()?;
+        let node = self.world.page(focused)?.focused_element()?;
+        Some((focused, node))
     }
 
     fn control_value(&self, tab: super::TabId, node: otlyra_dom::NodeId) -> Option<String> {
-        let index = self.tabs.iter().position(|candidate| candidate.id == tab)?;
-        let document = self.page(index)?.document();
+        let document = self.world.page(tab)?.document();
         otlyra_dom::form::Control::of(document, node)
             .is_some_and(otlyra_dom::form::Control::is_text_entry)
             .then(|| document.form().value(document, node).to_owned())
@@ -808,18 +1020,26 @@ impl Browser {
         self.page_focus_told = after;
         self.sync_world();
         if let Some((tab, node)) = before {
-            if let Some((focused_tab, focused, value)) = self.focus_value.take()
-                && (focused_tab, focused) == (tab, node)
-                && self
-                    .control_value(tab, node)
-                    .is_some_and(|now| now != value)
+            let previous = self.focus_value.take();
+            if self.tabs.iter().any(|candidate| candidate.id == tab)
+                || self.keyboard_frame_id() == Some(tab)
             {
-                self.world.dispatch_input(tab, node, "change", "{}");
+                if let Some((focused_tab, focused, value)) = previous
+                    && (focused_tab, focused) == (tab, node)
+                    && self
+                        .control_value(tab, node)
+                        .is_some_and(|now| now != value)
+                {
+                    self.world.dispatch_input(tab, node, "change", "{}");
+                }
+                self.world.dispatch_input(tab, node, "blur", "{}");
+                self.world.dispatch_input(tab, node, "focusout", "{}");
             }
-            self.world.dispatch_input(tab, node, "blur", "{}");
-            self.world.dispatch_input(tab, node, "focusout", "{}");
         }
-        if let Some((tab, node)) = after {
+        if let Some((tab, node)) = after
+            && (self.tabs.iter().any(|candidate| candidate.id == tab)
+                || self.keyboard_frame_id() == Some(tab))
+        {
             self.focus_value = self
                 .control_value(tab, node)
                 .map(|value| (tab, node, value));
@@ -834,8 +1054,11 @@ impl Browser {
     /// Tell the page the pointer moved: over/out and enter/leave when the
     /// element under it changed, and the move itself if the page listens.
     pub(super) fn page_pointer_moved(&mut self) {
-        let point = self.page_point();
-        let tab = self.tabs[self.active].id;
+        let tab = self.active_id();
+        let top = f64::from(self.page_top());
+        let point = self
+            .page_point()
+            .filter(|&(x, y, target)| self.world.frame_hit(tab, target, x, y + top).is_none());
         let now = point.map(|(_, _, target)| (tab, target));
         let (x, y) = point.map_or((0.0, 0.0), |(x, y, _)| (x, y));
         let buttons = u8::from(self.page_press.is_some() || self.selecting);
@@ -976,6 +1199,7 @@ impl Browser {
     pub(super) fn page_key_activation(&mut self, key: Key, modifiers: Modifiers) -> bool {
         use otlyra_dom::form::{Control, InputKind};
         if modifiers.is_accelerator()
+            || self.frame_owns_keyboard()
             || self.keyboard_surface != SURFACE_PAGE
             || self.tabs[self.active].system.is_some()
         {
@@ -1063,3 +1287,7 @@ impl Browser {
         cancelled
     }
 }
+
+#[cfg(test)]
+#[path = "input/frame_tests.rs"]
+mod frame_tests;

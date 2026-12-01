@@ -218,6 +218,14 @@ impl PageScene {
         self.control_at(x, y).is_some()
     }
 
+    /// Whether a press here can put a caret in a text entry control.
+    pub(crate) fn text_entry_under(&self, x: f64, y: f64) -> bool {
+        use otlyra_dom::form::Control;
+        self.control_at(x, y)
+            .and_then(|node| Control::of(&self.document, node))
+            .is_some_and(Control::is_text_entry)
+    }
+
     /// The pointer moved to this point. Returns whether the page has to be drawn
     /// again.
     pub fn pointer_moved(&mut self, x: f64, y: f64) -> bool {
@@ -454,6 +462,38 @@ impl PageScene {
                     rect.height() as f32,
                 )
             })
+    }
+
+    /// The interior a frame paints into, in the coordinates used for hit testing.
+    pub(crate) fn frame_content_rect(&self, node: NodeId) -> Option<otlyra_layout::Rect> {
+        let id = self.boxes.box_for(node)?;
+        let on_screen = self.rect_of(id)?;
+        let fragment = self
+            .layout
+            .as_ref()?
+            .1
+            .iter()
+            .find(|fragment| fragment.box_id == Some(id))?;
+        let (left, top) = match fragment.used {
+            Some(used) => (
+                used.border.left + used.padding.left,
+                used.border.top + used.padding.top,
+            ),
+            None => {
+                let style = &fragment.style;
+                (
+                    style.border.left.width + style.padding.left.resolve(0.0),
+                    style.border.top.width + style.padding.top.resolve(0.0),
+                )
+            }
+        };
+        let (width, height) = self.content_size_of(node)?;
+        Some(otlyra_layout::Rect::new(
+            on_screen.x + left,
+            on_screen.y + top,
+            width,
+            height,
+        ))
     }
 
     /// The `href` of a box, if it is a link with one.

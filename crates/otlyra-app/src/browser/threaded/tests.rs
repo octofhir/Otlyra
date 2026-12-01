@@ -7,6 +7,7 @@ mod accessibility;
 mod action_targets;
 mod content_timer_budget;
 mod download_shutdown;
+mod early_first_frame;
 mod hidden_preparation;
 mod initial_environment;
 
@@ -527,6 +528,9 @@ fn sidebar_shows_groups_and_routes_the_native_context_menu() {
                     window.snapshot.serial >= serial && window.pending.is_empty()
                 });
                 assert!(window.snapshot.groups[0].collapsed);
+                // Receiving the owner's acknowledgment can dirty the frame.
+                // Compare raster paths for the same published scene.
+                pump.frame(&mut window).unwrap();
                 assert_full_pixels(&mut window, &mut pump, viewport);
             }
         }
@@ -670,6 +674,7 @@ fn sidebar_shows_link_opened_tabs_in_foldable_branches() {
         });
         assert!(window.snapshot.tabs[1].branch_collapsed);
         assert_eq!(window.tabs.len(), 5);
+        pump.frame(&mut window).unwrap();
         assert_full_pixels(&mut window, &mut pump, viewport);
     }
 }
@@ -1491,11 +1496,21 @@ fn assert_full_pixels(window: &mut WindowBrowser, pump: &mut FramePump, viewport
     let actual = pump.pixels().unwrap();
     let mut whole = FramePump::new(viewport);
     whole.frame(window).unwrap();
-    assert_eq!(
-        actual,
-        whole.pixels().unwrap(),
-        "partial raster must match a fresh surface"
-    );
+    let expected = whole.pixels().unwrap();
+    assert_eq!(actual.len(), expected.len(), "raster byte count");
+    if let Some((index, (actual, expected))) = actual
+        .chunks_exact(4)
+        .zip(expected.chunks_exact(4))
+        .enumerate()
+        .find(|(_, (actual, expected))| actual != expected)
+    {
+        let width = viewport.width as usize;
+        panic!(
+            "partial raster differs at ({}, {}): {actual:?} != {expected:?}",
+            index % width,
+            index / width,
+        );
+    }
 }
 
 #[test]
@@ -1866,4 +1881,63 @@ fn partial_field_raster_matches_full_damage_and_records_cost() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/content-damage-cpu-pairs.json");
     std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+}
+
+#[test]
+fn navigation_feedback_does_not_wait_for_the_content_owner() {
+    for scale in [1.0, 2.0] {
+        let viewport = Viewport::new((900.0 * scale) as u32, (640.0 * scale) as u32, scale);
+        let mut window = window(viewport, "https://page.example/");
+        ready(&mut window);
+        window.ui.enable_sidebar(true); // Reduce Motion
+        let resume = pause_owner(&window);
+        window.apply(UiAction::Navigate("https://page.example/next".into()));
+        let target = window.serial;
+        assert!(window.snapshot.serial < target);
+
+        let scene = window.compose(viewport).unwrap();
+        let sidebar = scene
+            .layers
+            .iter()
+            .find(|layer| layer.id == LayerId(LAYER_SIDEBAR))
+            .unwrap();
+        let progress = scene
+            .layers
+            .iter()
+            .find(|layer| layer.id == activity::LAYER_NAVIGATION_ACTIVITY)
+            .expect("navigation is visible before acknowledgement");
+        assert_eq!(progress.rect.x, sidebar.rect.x + sidebar.rect.width);
+        assert_eq!(progress.rect.x + progress.rect.width, viewport.width);
+        assert_eq!(
+            progress.rect.y + progress.rect.height,
+            (UI_HEIGHT * scale).round() as u32
+        );
+        assert_eq!(progress.rect.height, (2.0 * scale).round() as u32);
+        assert_eq!(window.next_frame(), FrameRequest::None);
+        assert!(
+            window
+                .ui
+                .describe()
+                .iter()
+                .any(|node| node.label == "Stop loading")
+        );
+
+        window.apply(UiAction::Stop);
+        let scene = window.compose(viewport).unwrap();
+        assert!(
+            !scene
+                .layers
+                .iter()
+                .any(|layer| layer.id == activity::LAYER_NAVIGATION_ACTIVITY)
+        );
+        assert!(
+            window
+                .ui
+                .describe()
+                .iter()
+                .any(|node| node.label == "Reload")
+        );
+        drop(resume);
+        wait(&mut window, |window| window.snapshot.serial >= target + 1);
+    }
 }

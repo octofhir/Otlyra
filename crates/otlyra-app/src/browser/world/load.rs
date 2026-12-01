@@ -6,7 +6,8 @@
 //! one that holds a `PendingLoad`, so it is kept whole, from the first byte to the
 //! last.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use otlyra_css::cascade::{FetchedSheet, StyleSources};
 use otlyra_dom::NodeId;
@@ -14,11 +15,15 @@ use otlyra_layout::Images;
 use url::Url;
 
 use crate::downloads;
-use crate::fetcher::{Body, Fetched, ResourceKind};
+use crate::fetcher::{Body, Fetched, Fetcher, ResourceKind};
 use crate::page::{PageScene, title_of};
 
 use super::super::TabId;
 use super::{PageWorld, ScriptNavigation, WorldEvent};
+
+mod css_links;
+
+use css_links::css_request_key;
 
 /// A load in flight, and everything it is still waiting for.
 pub(super) struct PendingLoad {
@@ -42,18 +47,31 @@ pub(super) struct PendingLoad {
     /// The base the page's style resolves against, and the stylesheets fetched
     /// for it so far.
     sources: std::rc::Rc<std::cell::RefCell<StyleSources>>,
+    /// The painted page owns a stylesheet snapshot; refresh it only when the
+    /// load adds a sheet, not on every frame.
+    styles_changed: bool,
+    /// Also cover author sheets added by the parser or modules after the
+    /// painted scene was installed, not just during the final classic turn.
+    installed_mutations: u64,
     /// What styles the document for script, over `sources`: shared with the
     /// page once it is shown, which lays the document out for script with it.
     script_styler: Option<std::rc::Rc<otlyra_css::cascade::ScriptStyler>>,
     /// Every sheet an `@import` has asked for, by address: a sheet imported
     /// twice, or by a sheet it imports itself, is fetched once.
     imports_asked: HashSet<Url>,
+    /// One fetched import can serve both print-only and screen stylesheets.
+    import_owners: HashMap<Url, HashSet<NodeId>>,
     /// How many stylesheets have been asked for, linked and imported together.
     sheets_asked: usize,
     /// The `<link rel=stylesheet>` elements already asked for. A parse stopped
     /// at a script shows the document a piece at a time, and each piece may
     /// link a sheet the last one did not have.
-    links_asked: HashSet<NodeId>,
+    links_asked: HashMap<NodeId, String>,
+    /// What the live parser observed when it inserted each eligible link.
+    parser_links: HashMap<NodeId, (String, String)>,
+    /// Same-document requests are shared by early links, later links and imports.
+    css_requests: HashMap<String, CssResult>,
+    discover_styles_during_parse: bool,
     /// The same for the elements that show a picture.
     pictures_asked: HashSet<NodeId>,
     images: Images,
@@ -70,7 +88,12 @@ pub(super) struct PendingLoad {
     /// The `<script src>` elements, in the order the document names them.
     script_order: Vec<NodeId>,
     /// The source of each of those that has arrived.
-    scripts: HashMap<NodeId, String>,
+    scripts: HashMap<NodeId, std::rc::Rc<str>>,
+    /// A preload can arrive before a preceding parser blocker lets us
+    /// discover the element. Keep its result until the parser reaches it.
+    preloaded_scripts: HashMap<String, Option<std::rc::Rc<str>>>,
+    requested_scripts: HashSet<NodeId>,
+    first_render: FirstRender,
     /// The page's script world, kept alive from the parse until the external
     /// scripts have run in it.
     pub(super) runner: Option<Box<dyn otlyra_html::ScriptRunner>>,
@@ -80,6 +103,24 @@ pub(super) struct PendingLoad {
     /// When the load passed each of its stages, for the `page.timing` line.
     timing: LoadTiming,
 }
+
+#[derive(Default)]
+enum FirstRender {
+    #[default]
+    Unseen,
+    Waiting(Instant),
+    Done,
+}
+
+#[derive(Clone)]
+enum CssResult {
+    Loading(u64),
+    Settled(Option<FetchedSheet>),
+}
+
+// Give the native compositor one opportunity, not a dependency the load
+// needs in order to finish. Hidden/offscreen windows may never report a frame.
+pub(super) const FIRST_RENDER_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// When a load passed each of its stages, and how long the work in the last
 /// of them took: what says whether a slow page waited on the network, on its
@@ -96,6 +137,39 @@ struct LoadTiming {
 }
 
 impl PendingLoad {
+    fn ready_to_finish(&self) -> bool {
+        self.document_arrived
+            && self.parse.is_none()
+            && self
+                .outstanding
+                .values()
+                .flatten()
+                .all(|resource| !self.waits_for(resource))
+    }
+
+    fn waits_for(&self, resource: &PendingResource) -> bool {
+        match resource {
+            PendingResource::CssSource(_) => false,
+            PendingResource::Import(import) => self
+                .import_owners
+                .get(&import.url)
+                .is_some_and(|owners| !owners.is_empty()),
+            _ => true,
+        }
+    }
+
+    /// BiDi's interactive milestone is DOMContentLoaded, not a painted frame
+    /// or even EOF if deferred scripts still have to run.
+    pub(super) fn interactive(&self) -> bool {
+        self.document_arrived
+            && self.parse.is_none()
+            && self.script_order.is_empty()
+            && self
+                .runner
+                .as_ref()
+                .is_none_or(|runner| !runner.modules_pending())
+    }
+
     pub(super) fn set_viewport(
         &mut self,
         document: &mut otlyra_dom::Document,
@@ -130,6 +204,9 @@ impl PendingLoad {
 
 /// What a subresource is for once it lands.
 pub(super) enum PendingResource {
+    /// The common response record, even if an early link is later removed.
+    /// This marker does not itself block rendering or finish.
+    CssSource(String),
     /// The `<link>` whose stylesheet this is.
     Stylesheet(NodeId),
     /// A sheet an `@import` asked for.
@@ -324,10 +401,16 @@ impl PageWorld {
             record,
             restore_scroll,
             sources: std::rc::Rc::new(std::cell::RefCell::new(StyleSources::default())),
+            styles_changed: true,
+            installed_mutations: 0,
             script_styler: None,
             imports_asked: HashSet::new(),
+            import_owners: HashMap::new(),
             sheets_asked: 0,
-            links_asked: HashSet::new(),
+            links_asked: HashMap::new(),
+            parser_links: HashMap::new(),
+            css_requests: HashMap::new(),
+            discover_styles_during_parse: false,
             pictures_asked: HashSet::new(),
             images: Images::default(),
             picture_sources: HashMap::new(),
@@ -335,6 +418,9 @@ impl PageWorld {
             parse: None,
             script_order: Vec::new(),
             scripts: HashMap::new(),
+            preloaded_scripts: HashMap::new(),
+            requested_scripts: HashSet::new(),
+            first_render: FirstRender::Unseen,
             runner: None,
             modules_asked: HashSet::new(),
             timing: LoadTiming::default(),
@@ -437,6 +523,7 @@ impl PageWorld {
             pending.timing.built = Some(std::time::Instant::now());
             pending.timing.build = arrived.elapsed();
         }
+        self.maybe_finish_load(tab);
         built
     }
 
@@ -532,6 +619,7 @@ impl PageWorld {
             loaded.nosniff,
             &loaded.bytes,
         );
+        let indexed_db_allowed = sniffed.is_document() && self.can_use_indexed_db(tab, &loaded);
         let final_url = loaded.final_url;
         // What this document asks for from now on is caused by it.
         self.fetcher.set_initiator(tab.0, Some(final_url.clone()));
@@ -545,41 +633,80 @@ impl PageWorld {
         let mut parser = None;
         let parsed = match &sniffed {
             kind if kind.is_document() => {
-                let mut scripts = Box::new(otlyra_script::PageScripts::new(final_url.clone()));
-                if let Some(jar) = &self.cookie_jar {
-                    scripts.set_cookies(std::sync::Arc::new(crate::cookies::ScriptCookies(
-                        std::sync::Arc::clone(jar),
-                    )));
-                }
+                // Parsing the head must not wait for the scripting
+                // environment. Initialize it only when the parser reaches a
+                // script (or finishes a scriptless document).
+                let here = final_url.clone();
+                let cookies = self.cookie_jar.clone();
+                let local = std::sync::Arc::clone(&self.local_storage);
+                let top = self.top_of(tab);
                 let session =
-                    std::sync::Arc::clone(&self.slots.entry(tab).or_default().session_storage);
-                scripts.set_storage(std::sync::Arc::clone(&self.local_storage), session);
-                if let Some(cache) = &self.code_cache {
-                    scripts.set_code_cache(std::sync::Arc::clone(cache));
-                }
-                // `load` waits for the document's pictures and sheets, which
-                // this world fetches; it fires it in `finish_load`.
-                scripts.hold_load_event();
-                if let Some(pending) = self.pending(tab) {
-                    scripts.set_initial_time_origin(pending.started);
-                }
-                scripts
-                    .set_initial_hidden(self.environment.visible_tab() != Some(self.top_of(tab)));
+                    std::sync::Arc::clone(&self.slots.entry(top).or_default().session_storage);
+                let indexed_db =
+                    indexed_db_allowed.then(|| std::sync::Arc::clone(&self.indexed_db));
+                let cache = self.code_cache.clone();
+                let started_at = self.pending(tab).map(|pending| pending.started);
+                let hidden = self.environment.visible_tab() != Some(top);
                 let viewport = self.script_viewport(tab);
-                scripts.set_initial_viewport(
-                    f64::from(viewport.width),
-                    f64::from(viewport.height),
-                    f64::from(viewport.scale),
-                );
-                scripts.set_initial_color_scheme(
-                    viewport.color_scheme == otlyra_css::cascade::ColorScheme::Dark,
-                );
-                let started = otlyra_html::start_parse(
-                    &loaded.bytes,
-                    loaded.charset.as_deref(),
-                    Some(scripts),
-                    sources,
-                );
+                let make_runner = Box::new(move || -> Box<dyn otlyra_html::ScriptRunner> {
+                    let mut scripts = Box::new(otlyra_script::PageScripts::new(here));
+                    if let Some(jar) = cookies {
+                        scripts
+                            .set_cookies(std::sync::Arc::new(crate::cookies::ScriptCookies(jar)));
+                    }
+                    scripts.set_storage(local, session);
+                    scripts.set_indexed_db(indexed_db);
+                    if let Some(cache) = cache {
+                        scripts.set_code_cache(cache);
+                    }
+                    scripts.hold_load_event();
+                    if let Some(started_at) = started_at {
+                        scripts.set_initial_time_origin(started_at);
+                    }
+                    scripts.set_initial_hidden(hidden);
+                    scripts.set_initial_viewport(
+                        f64::from(viewport.width),
+                        f64::from(viewport.height),
+                        f64::from(viewport.scale),
+                    );
+                    scripts.set_initial_color_scheme(
+                        viewport.color_scheme == otlyra_css::cascade::ColorScheme::Dark,
+                    );
+                    scripts
+                });
+                let early = matches!(sniffed, otlyra_net::Sniffed::Html)
+                    && !loaded
+                        .response_headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"));
+                let started = if let Some(pending) = self
+                    .slots
+                    .get_mut(&tab)
+                    .and_then(|slot| slot.pending.as_mut())
+                    .filter(|_| early)
+                {
+                    pending.discover_styles_during_parse = true;
+                    let here = document_url(&final_url);
+                    let fetcher = &mut self.fetcher;
+                    let mut found = |document: &otlyra_dom::Document, node| {
+                        pending.discover_stylesheet(fetcher, tab, &here, document, node);
+                    };
+                    otlyra_html::start_parse_with_lazy_runner(
+                        &loaded.bytes,
+                        loaded.charset.as_deref(),
+                        make_runner,
+                        sources,
+                        Some(&mut found),
+                    )
+                } else {
+                    otlyra_html::start_parse_with_lazy_runner(
+                        &loaded.bytes,
+                        loaded.charset.as_deref(),
+                        make_runner,
+                        sources,
+                        None,
+                    )
+                };
                 parser = Some(started.parser);
                 started.document
             }
@@ -624,7 +751,10 @@ impl PageWorld {
         // The scene the reader sees while the rest arrives. Everything below is
         // asked for on the document's authority and resolved against its base
         // URL, which a base element in what has been parsed so far can move.
-        let page = shown(PageScene::at(parsed, document_url(&final_url)), interface);
+        let mut page = shown(PageScene::at(parsed, document_url(&final_url)), interface);
+        if let Some(pending) = self.pending(tab) {
+            page.set_scroll(pending.restore_scroll);
+        }
         let (here, base) = (page.url().to_string(), page.base_url().clone());
         let document = page.document();
 
@@ -632,26 +762,12 @@ impl PageWorld {
         let mut outstanding: HashMap<u64, Vec<PendingResource>> = HashMap::new();
         // What the preload scan already put on the wire, taken back so this
         // load's own table does not overwrite it.
-        let mut preloaded: HashMap<u64, Vec<PendingResource>> = self
+        let preloaded: HashMap<u64, Vec<PendingResource>> = self
             .pending_mut(tab)
             .map(|pending| std::mem::take(&mut pending.outstanding))
             .unwrap_or_default();
         // Pictures that were decoded for an earlier page and are still here.
         let mut ready = Images::default();
-        let links = otlyra_css::cascade::stylesheet_links(document);
-        self.request_subresources(
-            tab,
-            &mut outstanding,
-            &here,
-            &base,
-            links.iter().take(STYLESHEET_LIMIT).map(|link| {
-                (
-                    link.href.clone(),
-                    PendingResource::Stylesheet(link.node),
-                    ResourceKind::Stylesheet,
-                )
-            }),
-        );
         // Which of the pictures an element offers is a question about the
         // window: how wide it is and how many device pixels it has to a CSS
         // pixel. Asked here, before the fetch, because a browser fetches the
@@ -683,49 +799,12 @@ impl PageWorld {
             .collect();
         self.request_subresources(tab, &mut outstanding, &here, &base, wanted.into_iter());
 
-        // The scripts the parse did not run where they stood, because their
-        // bytes were not in yet. They run after it, in document order, which is
-        // `defer` — late, and the thing the parser learning to suspend will fix.
-        let scripts: Vec<(NodeId, String)> = deferred_scripts
-            .iter()
-            .filter_map(|node| {
-                let src = document.attr(*node, "src")?.trim().to_owned();
-                (!src.is_empty()).then_some((*node, src))
-            })
-            .take(SCRIPT_LIMIT)
-            .collect();
-        let script_order: Vec<NodeId> = scripts.iter().map(|(node, _)| *node).collect();
-        // The preload scan already asked for most of these, and those requests
-        // are in flight now. Asking again would be a second request for a file
-        // already coming: what the scan started is adopted here instead, by
-        // naming the node its bytes belong to.
-        let mut wanted = Vec::new();
-        // The script the parse is *stopped* at comes first and is not one of
-        // the deferred ones: nothing after it exists yet, so it is the only
-        // thing standing between this page and the rest of itself.
+        // Keep the preload table: request_parser_scripts attaches nodes to its
+        // in-flight entries without requesting script bytes a second time.
+        outstanding.extend(preloaded);
         let stopped_at = parser
             .as_ref()
-            .and_then(otlyra_html::HtmlParser::blocked_on)
-            .and_then(|node| {
-                let src = document.attr(node, "src")?.trim().to_owned();
-                (!src.is_empty()).then_some((node, src))
-            });
-        for (node, src) in stopped_at.into_iter().chain(scripts) {
-            let Some(url) = Self::subresource_url(&here, &base, &src) else {
-                continue;
-            };
-            let adopted = preloaded.values_mut().find(|held| {
-                held.iter()
-                    .any(|held| matches!(held, PendingResource::ScriptSource(held) if *held == url))
-            });
-            match adopted {
-                Some(held) => held.push(PendingResource::Script(node)),
-                None => wanted.push((url, PendingResource::Script(node), ResourceKind::Script)),
-            }
-        }
-        outstanding.extend(preloaded);
-        self.request_subresources(tab, &mut outstanding, &here, &base, wanted.into_iter());
-        report_limit(links.len(), STYLESHEET_LIMIT, "stylesheets");
+            .and_then(otlyra_html::HtmlParser::blocked_on);
         report_limit(pictures.len(), IMAGE_LIMIT, "pictures");
         let imports: Vec<Import> = otlyra_css::cascade::style_element_imports(document, &base)
             .into_iter()
@@ -738,10 +817,22 @@ impl PageWorld {
         let title = title_of(document);
 
         let title = title.unwrap_or_else(|| final_url.clone());
+        // Installing the new document retires its predecessor's realm and
+        // generation, not merely its old navigation's fetch table.
+        self.cancel_document_fetches(tab);
+        self.generations += 1;
         let Some(slot) = self.slots.get_mut(&tab) else {
             return true;
         };
+        let installed_mutations = page.document().mutations();
         slot.page = Some(page);
+        slot.indexed_db_allowed = indexed_db_allowed;
+        slot.scripts = None;
+        slot.generation = self.generations;
+        slot.swept_at_build = None;
+        slot.observed_epoch = None;
+        slot.pictures_asked.clear();
+        slot.picture_events.clear();
         let Some(pending) = slot.pending.as_mut() else {
             self.events.push(WorldEvent::Arrived {
                 tab,
@@ -752,20 +843,14 @@ impl PageWorld {
             return true;
         };
         pending.outstanding = outstanding;
+        pending.installed_mutations = installed_mutations;
         pending.images.extend(ready);
-        pending.script_order = script_order;
         pending.runner = page_scripts;
         // A parse that is stopped keeps its parser here. The page above is
         // already on screen; this is what carries on tokenizing into it when
         // the script it is waiting for arrives.
         pending.parse = parser;
         pending.sources.borrow_mut().base = base;
-        pending.sheets_asked = links.len().min(STYLESHEET_LIMIT);
-        pending.links_asked = links
-            .iter()
-            .take(STYLESHEET_LIMIT)
-            .map(|link| link.node)
-            .collect();
         pending.pictures_asked = pictures
             .iter()
             .take(IMAGE_LIMIT)
@@ -780,16 +865,66 @@ impl PageWorld {
             url: final_url,
             recorded,
         });
+        self.request_stylesheet_links(tab);
         self.request_imports(tab, imports);
+        self.request_parser_scripts(tab, stopped_at, &deferred_scripts);
         self.request_modules(tab);
-
-        if self
-            .pending(tab)
-            .is_some_and(|pending| pending.outstanding.is_empty())
-        {
-            self.finish_load(tab);
-        }
+        self.resume_parse(tab);
         true
+    }
+
+    /// The parser supplies deferred elements in document order. Many already
+    /// have a network request or bytes from the preload scan.
+    fn request_parser_scripts(
+        &mut self,
+        tab: TabId,
+        blocking: Option<NodeId>,
+        deferred: &[NodeId],
+    ) {
+        let Some(page) = self.page(tab) else {
+            return;
+        };
+        let (here, base) = (page.url().to_string(), page.base_url().clone());
+        let scripts = blocking
+            .into_iter()
+            .chain(deferred.iter().copied().take(SCRIPT_LIMIT))
+            .filter_map(|node| {
+                let src = page.document().attr(node, "src")?.trim();
+                Some((node, Self::subresource_url(&here, &base, src)?))
+            })
+            .collect::<Vec<_>>();
+        let Some(pending) = self.pending_mut(tab) else {
+            return;
+        };
+        let mut wanted = Vec::new();
+        for (node, url) in scripts {
+            if !pending.requested_scripts.insert(node) {
+                continue;
+            }
+            if blocking != Some(node) {
+                pending.script_order.push(node);
+            }
+            if let Some(source) = pending.preloaded_scripts.get(&url) {
+                if let Some(source) = source {
+                    if let Some(runner) = pending.runner.as_mut() {
+                        runner.prepare_external(source, &url);
+                    }
+                    pending.scripts.insert(node, std::rc::Rc::clone(source));
+                }
+                continue;
+            }
+            let adopted = pending.outstanding.values_mut().find(|resources| {
+                resources.iter().any(|resource| {
+                    matches!(resource, PendingResource::ScriptSource(source_url) if *source_url == url)
+                })
+            });
+            if let Some(resources) = adopted {
+                resources.push(PendingResource::Script(node));
+            } else {
+                wanted.push((url, PendingResource::Script(node), ResourceKind::Script));
+            }
+        }
+        self.request_for_load(tab, wanted.into_iter());
     }
 
     /// Ask for a page's subresources, recording which nodes each answer feeds.
@@ -851,32 +986,57 @@ impl PageWorld {
     /// Ask for the sheets `@import` rules name: each once, however many rules
     /// name it, and no deeper and no more of them than the limits allow.
     fn request_imports(&mut self, tab: TabId, imports: Vec<Import>) {
-        let Some(pending) = self.pending_mut(tab) else {
+        if imports.is_empty() {
+            return;
+        }
+        let Some(slot) = self.slots.get_mut(&tab) else {
             return;
         };
-        let mut wanted = Vec::new();
-        for import in imports {
+        let (Some(page), Some(pending)) = (slot.page.as_ref(), slot.pending.as_mut()) else {
+            return;
+        };
+        let here = page.url().as_str();
+        let mut imports = VecDeque::from(imports);
+        while let Some(import) = imports.pop_front() {
             if import.depth > IMPORT_DEPTH_LIMIT {
                 tracing::warn!(url = %import.url, "an import nested past the limit is not fetched");
                 continue;
             }
-            if pending.imports_asked.contains(&import.url) {
+            if !pending
+                .import_owners
+                .entry(import.url.clone())
+                .or_default()
+                .insert(import.owner)
+            {
                 continue;
             }
-            if pending.sheets_asked >= STYLESHEET_LIMIT {
-                tracing::warn!(url = %import.url, "an import past the stylesheet limit is not fetched");
+            if !Self::may_reach(here, &import.url) {
                 continue;
             }
-            pending.imports_asked.insert(import.url.clone());
-            pending.sheets_asked += 1;
-            wanted.push((
-                import.url.to_string(),
-                PendingResource::Import(import),
-                ResourceKind::Stylesheet,
-            ));
+            let key = css_request_key(import.url.clone());
+            match pending.ask_css(&mut self.fetcher, tab, &key) {
+                Some(CssResult::Loading(id)) => {
+                    // The common response covers all aliases; media applies to
+                    // each referring owner, not to the underlying request.
+                    if pending.imports_asked.insert(import.url.clone()) {
+                        pending
+                            .outstanding
+                            .entry(id)
+                            .or_default()
+                            .push(PendingResource::Import(import));
+                    }
+                }
+                Some(CssResult::Settled(Some(sheet))) => {
+                    imports.extend(Import::all_in(&sheet, import.depth, import.owner));
+                    let mut sources = pending.sources.borrow_mut();
+                    if !sources.imports.contains_key(&import.url) {
+                        sources.imports.insert(import.url, sheet);
+                        pending.styles_changed = true;
+                    }
+                }
+                Some(CssResult::Settled(None)) | None => {}
+            }
         }
-        // Absolute already, each resolved against the sheet that named it.
-        self.request_for_load(tab, wanted.into_iter());
     }
 
     /// A stylesheet or a picture arrived.
@@ -893,23 +1053,18 @@ impl PageWorld {
         let Some(wanted) = pending.outstanding.remove(&fetched.id) else {
             return;
         };
-        // Whether a script the parse might be waiting for has landed.
-        let mut resumed = false;
-        // What the sheets that landed import in turn.
-        let mut imports = Vec::new();
-        // What became of the pictures elements asked for, for their documents.
-        let mut pictures = Vec::new();
-        // Module sources, for the page's runner.
-        let mut modules = Vec::new();
-        // A sheet settled, which a script may have been waiting for.
-        if wanted.iter().any(|resource| {
+        // A failed script or stylesheet settles the parser dependency too.
+        let resumed = wanted.iter().any(|resource| {
             matches!(
                 resource,
-                PendingResource::Stylesheet(_) | PendingResource::Import(_)
+                PendingResource::Stylesheet(_)
+                    | PendingResource::Import(_)
+                    | PendingResource::Script(_)
             )
-        }) {
-            resumed = true;
-        }
+        });
+        let mut imports = Vec::new();
+        let mut pictures = Vec::new();
+        let mut modules = Vec::new();
 
         match fetched.result {
             Ok(mut loaded) => {
@@ -940,43 +1095,69 @@ impl PageWorld {
                     self.images.insert(fetched.url.clone(), image);
                 }
 
+                let script_source = wanted
+                    .iter()
+                    .any(|resource| {
+                        matches!(
+                            resource,
+                            PendingResource::Script(_) | PendingResource::ScriptSource(_)
+                        )
+                    })
+                    .then(|| {
+                        std::rc::Rc::<str>::from(decode_text(
+                            &loaded.bytes,
+                            loaded.charset.as_deref(),
+                        ))
+                    });
+                let css = wanted
+                    .iter()
+                    .any(|resource| matches!(resource, PendingResource::CssSource(_)))
+                    .then(|| fetched_sheet(&loaded, &fetched.url))
+                    .flatten();
                 for resource in wanted {
                     match resource {
+                        PendingResource::CssSource(url) => {
+                            pending
+                                .css_requests
+                                .insert(url, CssResult::Settled(css.clone()));
+                        }
                         PendingResource::Stylesheet(node) => {
-                            if let Some(sheet) = fetched_sheet(&loaded, &fetched.url) {
-                                imports.extend(Import::all_in(&sheet, 0, node));
-                                pending.sources.borrow_mut().links.insert(node, sheet);
+                            if let Some(sheet) = css.clone() {
+                                pending.apply_link(node, sheet, &mut imports);
                             }
                         }
                         PendingResource::Import(import) => {
-                            if let Some(sheet) = fetched_sheet(&loaded, &fetched.url) {
-                                imports.extend(Import::all_in(&sheet, import.depth, import.owner));
+                            if let (Some(sheet), Some(owners)) = (
+                                css.as_ref(),
+                                pending
+                                    .import_owners
+                                    .get(&import.url)
+                                    .filter(|owners| !owners.is_empty()),
+                            ) {
+                                for owner in owners {
+                                    imports.extend(Import::all_in(sheet, import.depth, *owner));
+                                }
                                 pending
                                     .sources
                                     .borrow_mut()
                                     .imports
-                                    .insert(import.url, sheet);
+                                    .insert(import.url, sheet.clone());
+                                pending.styles_changed = true;
                             }
                         }
                         PendingResource::Script(node) => {
-                            let source = decode_text(&loaded.bytes, loaded.charset.as_deref());
-                            if let Some(runner) = pending.runner.as_mut() {
-                                runner.prepare_external(&source, &fetched.url);
+                            if let Some(source) = script_source.as_ref() {
+                                if let Some(runner) = pending.runner.as_mut() {
+                                    runner.prepare_external(source, &fetched.url);
+                                }
+                                pending.scripts.insert(node, std::rc::Rc::clone(source));
                             }
-                            pending.scripts.insert(node, source);
-                            resumed = true;
                         }
                         PendingResource::Module(url) => {
                             modules.push((url, super::modules::module_response(Ok(&loaded))));
                         }
                         PendingResource::ScriptSource(src) => {
-                            // The preload scan's own entry. It answers a node
-                            // only once the parse has run and told us which
-                            // node that is — see `build_document`, which adds
-                            // a `Script(node)` beside this one. Before then
-                            // there is nothing to give the bytes to, and after
-                            // then this entry has nothing left to do.
-                            tracing::trace!(target: "page.script", %src, "a preloaded script arrived");
+                            pending.preloaded_scripts.insert(src, script_source.clone());
                         }
                         PendingResource::Image(node, src, density) => match decoded.as_ref() {
                             Some(image) => {
@@ -998,8 +1179,14 @@ impl PageWorld {
                 tracing::warn!(url = %fetched.url, %error, "subresource failed to load");
                 for resource in wanted {
                     match resource {
+                        PendingResource::CssSource(url) => {
+                            pending.css_requests.insert(url, CssResult::Settled(None));
+                        }
                         PendingResource::Image(node, src, _) => pictures.push((node, src, None)),
                         PendingResource::Module(url) => modules.push((url, Err(error.clone()))),
+                        PendingResource::ScriptSource(src) => {
+                            pending.preloaded_scripts.insert(src, None);
+                        }
                         _ => {}
                     }
                 }
@@ -1018,12 +1205,7 @@ impl PageWorld {
             self.resume_parse(tab);
         }
 
-        if self
-            .pending(tab)
-            .is_some_and(|pending| pending.outstanding.is_empty())
-        {
-            self.finish_load(tab);
-        }
+        self.maybe_finish_load(tab);
     }
 
     /// Carry on parsing a document that was stopped at a script, now that the
@@ -1052,7 +1234,7 @@ impl PageWorld {
                 matches!(
                     resource,
                     PendingResource::Stylesheet(_) | PendingResource::Import(_)
-                )
+                ) && pending.waits_for(resource)
             });
             if sheets_loading {
                 return;
@@ -1069,25 +1251,38 @@ impl PageWorld {
                 }
                 tracing::debug!(target: "page.script", "the script the parse waited for never came");
                 let mut parser = pending.parse.take().expect("just borrowed");
-                self.step_parse(tab, |document| parser.skip_script(document));
+                self.step_parse(tab, &mut parser, "");
                 self.after_parse_step(tab, parser);
                 continue;
             };
 
             let mut parser = pending.parse.take().expect("just borrowed");
-            self.step_parse(tab, |document| parser.supply_script(document, &source));
+            self.step_parse(tab, &mut parser, &source);
             self.after_parse_step(tab, parser);
         }
     }
 
     /// Run one step of a stopped parse over the tab's own tree.
-    fn step_parse(&mut self, tab: TabId, run: impl FnOnce(&mut otlyra_dom::Document)) {
-        if let Some(page) = self.page_mut(tab) {
-            page.with_document(run);
-            // The tree is longer than it was, so everything style and layout
-            // made of it is out of date.
-            page.document_changed();
+    fn step_parse(&mut self, tab: TabId, parser: &mut otlyra_html::HtmlParser, source: &str) {
+        let Some(slot) = self.slots.get_mut(&tab) else {
+            return;
+        };
+        let (Some(page), Some(pending)) = (slot.page.as_mut(), slot.pending.as_mut()) else {
+            return;
+        };
+        if pending.discover_styles_during_parse {
+            let here = page.url().clone();
+            let fetcher = &mut self.fetcher;
+            let mut found = |document: &otlyra_dom::Document, node| {
+                pending.discover_stylesheet(fetcher, tab, &here, document, node);
+            };
+            page.with_document(|document| {
+                parser.supply_script_with_links(document, source, &mut found)
+            });
+        } else {
+            page.with_document(|document| parser.supply_script(document, source));
         }
+        page.document_changed();
     }
 
     /// Put the parser back, or finish the parse if it has nothing left to wait
@@ -1097,33 +1292,12 @@ impl PageWorld {
         // part before it did not; those are asked for now, while the load is
         // still waiting, or they would never be asked for at all.
         self.request_found(tab);
+        self.request_parser_scripts(tab, parser.blocked_on(), parser.deferred_scripts());
         if parser.blocked_on().is_some() {
             if let Some(pending) = self.pending_mut(tab) {
                 pending.parse = Some(parser);
             }
-            // Module scripts the parse just passed start their fetches now.
             self.request_modules(tab);
-            let Some(parser) = self
-                .pending_mut(tab)
-                .and_then(|pending| pending.parse.take())
-            else {
-                return;
-            };
-            // Stopped again, at the next script. Ask for that one.
-            let src = self.page(tab).and_then(|page| {
-                let node = parser.blocked_on()?;
-                let src = page.document().attr(node, "src")?.trim().to_owned();
-                (!src.is_empty()).then_some((node, src))
-            });
-            if let Some((node, src)) = src {
-                self.request_for_load(
-                    tab,
-                    std::iter::once((src, PendingResource::Script(node), ResourceKind::Script)),
-                );
-            }
-            if let Some(pending) = self.pending_mut(tab) {
-                pending.parse = Some(parser);
-            }
             return;
         }
 
@@ -1147,6 +1321,7 @@ impl PageWorld {
     /// been asked for yet: the ones a parse that stopped at a script had not
     /// reached when the document was first put on screen.
     pub(super) fn request_found(&mut self, tab: TabId) {
+        self.request_stylesheet_links(tab);
         let Some(page) = self.page(tab) else {
             return;
         };
@@ -1156,11 +1331,6 @@ impl PageWorld {
         let (here, base) = (page.url().to_string(), page.base_url().clone());
         let document = page.document();
 
-        let links: Vec<_> = otlyra_css::cascade::stylesheet_links(document)
-            .into_iter()
-            .filter(|link| !pending.links_asked.contains(&link.node))
-            .take(STYLESHEET_LIMIT.saturating_sub(pending.sheets_asked))
-            .collect();
         let pictures: Vec<_> = otlyra_layout::image_sources(document, self.environment.viewport)
             .into_iter()
             .filter(|source| !pending.pictures_asked.contains(&source.node))
@@ -1168,14 +1338,19 @@ impl PageWorld {
             .collect();
         let imports: Vec<Import> = otlyra_css::cascade::style_element_imports(document, &base)
             .into_iter()
-            .filter(|(_, url)| !pending.imports_asked.contains(url))
+            .filter(|(owner, url)| {
+                pending
+                    .import_owners
+                    .get(url)
+                    .is_none_or(|owners| !owners.contains(owner))
+            })
             .map(|(owner, url)| Import {
                 url,
                 depth: 1,
                 owner,
             })
             .collect();
-        if links.is_empty() && pictures.is_empty() && imports.is_empty() {
+        if pictures.is_empty() && imports.is_empty() {
             return;
         }
 
@@ -1196,24 +1371,12 @@ impl PageWorld {
                 )),
             }
         }
-        for link in &links {
-            wanted.push((
-                link.href.clone(),
-                PendingResource::Stylesheet(link.node),
-                ResourceKind::Stylesheet,
-            ));
-        }
         tracing::debug!(
-            sheets = links.len(),
             pictures = pictures.len(),
             imports = imports.len(),
             "found more to ask for as the parse went on"
         );
         if let Some(pending) = self.pending_mut(tab) {
-            pending.sheets_asked += links.len();
-            pending
-                .links_asked
-                .extend(links.iter().map(|link| link.node));
             pending
                 .pictures_asked
                 .extend(pictures.iter().map(|source| source.node));
@@ -1239,7 +1402,14 @@ impl PageWorld {
             return false;
         };
         let document = self.page(tab).map(PageScene::document);
-        let viewport = self.environment.viewport;
+        let viewport = self.script_viewport(tab);
+        let applies = |node| {
+            document.is_none_or(|document| {
+                crate::media_of_sheet_owner(document, node).is_none_or(|media| {
+                    otlyra_css::cascade::media_condition_matches(&media, viewport)
+                })
+            })
+        };
         pending
             .outstanding
             .values()
@@ -1250,129 +1420,226 @@ impl PageWorld {
                 // style. What it says it is for is asked of the same matcher
                 // the cascade uses, so the two cannot come to disagree. An
                 // import blocks what the sheet it began in blocks.
-                PendingResource::Stylesheet(node)
-                | PendingResource::Import(Import { owner: node, .. }) => {
-                    document.is_none_or(|document| {
-                        crate::media_of_sheet_owner(document, *node).is_none_or(|media| {
-                            otlyra_css::cascade::media_condition_matches(&media, viewport)
-                        })
-                    })
-                }
-                PendingResource::Image(..)
+                PendingResource::Stylesheet(node) => applies(*node),
+                PendingResource::Import(import) => pending
+                    .import_owners
+                    .get(&import.url)
+                    .is_none_or(|owners| owners.iter().copied().any(applies)),
+                PendingResource::CssSource(_)
+                | PendingResource::Image(..)
                 | PendingResource::Script(..)
                 | PendingResource::ScriptSource(..)
                 | PendingResource::Module(..) => false,
             })
     }
 
-    /// Everything the page asked for has arrived or failed: build it for real.
-    fn finish_load(&mut self, tab: TabId) {
-        // A new page names its own backgrounds; what the last one asked for is not
-        // an answer for this one.
-        self.background_requests.clear();
+    pub(in crate::browser) fn set_early_render_allowed(&mut self, allowed: bool) {
+        self.early_render_allowed = allowed;
+        if !allowed && let Some(tab) = self.environment.visible_tab() {
+            self.abandon_first_render(tab);
+        }
+    }
 
-        let interface = self.environment.interface;
-        let viewport = self.environment.viewport;
-        self.generations += 1;
-        let generation = self.generations;
-        // What the page's script asked for while it loaded — an
-        // `XMLHttpRequest`, a script it inserted, an `import()` — is still
-        // the same document's: its answers are not a stale page's.
-        if let Some(slot) = self.slots.get(&tab)
-            && slot.pending.is_some()
+    pub(super) fn abandon_first_render(&mut self, tab: TabId) {
+        if let Some(pending) = self.pending_mut(tab)
+            && matches!(pending.first_render, FirstRender::Waiting(_))
         {
-            let from = slot.generation;
-            for fetch in self.page_fetches.values_mut() {
-                fetch.rebase(tab, from, generation);
+            pending.first_render = FirstRender::Done;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::browser) fn set_early_render_timeout(&mut self, timeout: Duration) {
+        self.early_render_timeout = timeout;
+    }
+
+    fn can_offer_first_render(&self, tab: TabId) -> bool {
+        self.early_render_allowed && self.environment.visible_tab() == Some(tab)
+    }
+
+    /// Sync the cascade used for painting, independent of script readiness.
+    /// This is also used on the no-window path, which never waits for a frame.
+    pub(in crate::browser) fn sync_loaded_styles(&mut self, tab: TabId) {
+        let Some(slot) = self.slots.get_mut(&tab) else {
+            return;
+        };
+        if let (Some(page), Some(pending)) = (slot.page.as_mut(), slot.pending.as_mut())
+            && pending.document_arrived
+            && std::mem::take(&mut pending.styles_changed)
+        {
+            page.set_stylesheets(pending.sources.borrow().clone());
+        }
+    }
+
+    /// A mark for this CSS-ready scene, never for a placeholder or the
+    /// previous page. The caller has built a real page in the active window.
+    pub(in crate::browser) fn early_render_token(&mut self, tab: TabId) -> Option<u64> {
+        if !self.can_offer_first_render(tab) {
+            return None;
+        }
+        let timeout = self.early_render_timeout;
+        let pending = self.pending_mut(tab)?;
+        if !pending.document_arrived || pending.parse.is_some() || pending.script_order.is_empty() {
+            return None;
+        }
+        match pending.first_render {
+            FirstRender::Unseen => {
+                pending.first_render = FirstRender::Waiting(Instant::now() + timeout);
             }
-            for fetch in self.module_fetches.values_mut() {
-                fetch.rebase(tab, from, generation);
+            FirstRender::Waiting(_) => {}
+            FirstRender::Done => return None,
+        }
+        Some(pending.document)
+    }
+
+    pub(in crate::browser) fn ack_early_render(&mut self, tab: TabId, document: u64) {
+        if let Some(pending) = self.pending_mut(tab)
+            && pending.document == document
+            && matches!(pending.first_render, FirstRender::Waiting(_))
+        {
+            pending.first_render = FirstRender::Done;
+        }
+    }
+
+    pub(in crate::browser) fn early_render_deadline(&self) -> Option<Instant> {
+        let tab = self.environment.visible_tab()?;
+        match self.pending(tab)?.first_render {
+            FirstRender::Waiting(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    // Wait only while a window can show this navigation. A dropped or delayed
+    // frame, hiding the window, or switching the tab cannot hold up the load.
+    pub(super) fn resume_after_first_render(&mut self) -> bool {
+        let now = Instant::now();
+        let visible = self
+            .environment
+            .visible_tab()
+            .filter(|_| self.early_render_allowed);
+        let mut ready = Vec::new();
+        for (tab, slot) in &mut self.slots {
+            let Some(pending) = slot.pending.as_mut() else {
+                continue;
+            };
+            if let FirstRender::Waiting(deadline) = pending.first_render
+                && (visible != Some(*tab) || now >= deadline)
+            {
+                pending.first_render = FirstRender::Done;
+            }
+            if matches!(pending.first_render, FirstRender::Done) && pending.ready_to_finish() {
+                ready.push(*tab);
             }
         }
+        let changed = !ready.is_empty();
+        for tab in ready {
+            self.finish_load(tab);
+        }
+        changed
+    }
+
+    fn maybe_finish_load(&mut self, tab: TabId) {
+        let offer = self.can_offer_first_render(tab);
+        let timeout = self.early_render_timeout;
+        let Some(pending) = self.pending_mut(tab) else {
+            return;
+        };
+        if !pending.ready_to_finish() {
+            return;
+        }
+        if offer
+            && pending
+                .script_order
+                .iter()
+                .any(|node| pending.scripts.contains_key(node))
+        {
+            match pending.first_render {
+                FirstRender::Unseen => {
+                    pending.first_render = FirstRender::Waiting(Instant::now() + timeout);
+                    return;
+                }
+                FirstRender::Waiting(at) if Instant::now() < at => return,
+                FirstRender::Waiting(_) | FirstRender::Done => {}
+            }
+        }
+        self.finish_load(tab);
+    }
+
+    /// The parser and resources are finished; run the classic defer queue
+    /// and fire the load events in the same order as in a no-window load.
+    fn finish_load(&mut self, tab: TabId) {
+        self.sync_loaded_styles(tab);
+        let viewport = self.environment.viewport;
         let Some(slot) = self.slots.get_mut(&tab) else {
             return;
         };
         let Some(mut pending) = slot.pending.take() else {
             return;
         };
-        let scroll = pending.restore_scroll;
-        let finishing = std::time::Instant::now();
-
-        // The scripts the page linked to, in the order it named them, then the
-        // load events that were waiting for them. This happens before the scene
-        // is rebuilt, so whatever they did to the document is in the first frame
-        // the reader sees rather than in a second one after a flash.
-        let (mut document, url) = slot.page.take().map(PageScene::into_document).unzip();
-        let mut scripts_ran = std::time::Duration::ZERO;
+        for id in pending.outstanding.keys() {
+            self.fetcher.cancel(*id);
+        }
+        let finishing = Instant::now();
+        let mut scripts_ran = Duration::ZERO;
+        let mut load_event = Duration::ZERO;
         let pictures = std::mem::take(&mut slot.picture_events);
-        if let (Some(document), Some(runner)) = (document.as_mut(), pending.runner.as_mut()) {
-            for node in &pending.script_order {
-                if let Some(source) = pending.scripts.get(node) {
-                    runner.run_external(source, *node, document);
-                }
-            }
-            scripts_ran = finishing.elapsed();
-            // The pictures that arrived or failed during the load, before the
-            // window's load, which waits for them.
-            for (node, loaded) in pictures {
-                runner.dispatch_input(document, node, if loaded { "load" } else { "error" }, "{}");
-            }
-            runner.release_load_event(document);
-        }
-        let load_event = finishing.elapsed();
-        // The page's own deferred work, up to a bounded budget. A page that
-        // paints from a `setTimeout(…, 0)` — which is most of what a framework
-        // does after hydrating — has done it by the time the first frame is
-        // built, rather than in a second frame after a flash. What it schedules
-        // beyond the budget waits for the loop, which is where a timer belongs.
-        if let (Some(document), Some(runner)) = (document.as_mut(), pending.runner.as_mut()) {
-            let ran = runner.settle(document, SETTLE_BUDGET);
-            if ran > 0 {
-                tracing::debug!(target: "page.script", ran, "the page settled");
-            }
-            runner.keep_code_caches();
-        }
-        let settled = finishing.elapsed();
-        // The isolate stays with the tab: its timers are still coming due and
-        // its listeners are still waiting.
-        slot.scripts = pending.runner.take();
-
-        let url_shown = url.clone();
-        if let (Some(document), Some(url)) = (document, url) {
-            let mut page = PageScene::with_resources(
-                document,
-                url,
-                // The script styler keeps its share, so the page takes a
-                // copy only when one is still held.
-                std::rc::Rc::try_unwrap(pending.sources)
-                    .map(std::cell::RefCell::into_inner)
-                    .unwrap_or_else(|shared| shared.borrow().clone()),
-                pending.images,
-                pending.picture_sources,
-            );
+        if let Some(page) = slot.page.as_mut() {
+            page.set_loaded_pictures(pending.images, pending.picture_sources);
             if let Some(styler) = pending.script_styler {
                 page.set_script_styler(styler);
             }
-            slot.page = Some(shown(page, interface));
+            if let Some(runner) = pending.runner.as_mut() {
+                page.with_document(|document| {
+                    for node in &pending.script_order {
+                        if let Some(source) = pending.scripts.get(node) {
+                            runner.run_external(source, *node, document);
+                        }
+                    }
+                    scripts_ran = finishing.elapsed();
+                    // Images still finish before window load.
+                    for (node, loaded) in pictures {
+                        runner.dispatch_input(
+                            document,
+                            node,
+                            if loaded { "load" } else { "error" },
+                            "{}",
+                        );
+                    }
+                    runner.release_load_event(document);
+                    load_event = finishing.elapsed();
+                    let ran = runner.settle(document, SETTLE_BUDGET);
+                    if ran > 0 {
+                        tracing::debug!(target: "page.script", ran, "the page settled");
+                    }
+                    runner.keep_code_caches();
+                });
+                if page.document().mutations() != pending.installed_mutations {
+                    // A defer script can insert an inline sheet. The painter's
+                    // snapshot of the author sheet list predates that script.
+                    page.invalidate_author_stylesheets();
+                }
+            }
         }
+        let settled = finishing.elapsed();
+        slot.scripts = pending.runner.take();
+
         let since = |at: Option<std::time::Instant>| {
             at.map_or(0, |at| at.duration_since(pending.started).as_millis())
         };
         tracing::info!(
             target: "page.timing",
-            url = url_shown.as_ref().map_or("", url::Url::as_str),
+            url = slot.page.as_ref().map_or("", |page| page.url().as_str()),
             arrived_ms = since(pending.timing.arrived),
             build_ms = pending.timing.build.as_millis(),
             built_ms = since(pending.timing.built),
             everything_ms = since(Some(finishing)),
             scripts_ms = scripts_ran.as_millis(),
-            load_event_ms = (load_event - scripts_ran).as_millis(),
-            settle_ms = (settled - load_event).as_millis(),
+            load_event_ms = load_event.saturating_sub(scripts_ran).as_millis(),
+            settle_ms = settled.saturating_sub(load_event).as_millis(),
             scene_ms = (finishing.elapsed() - settled).as_millis(),
             total_ms = pending.started.elapsed().as_millis(),
             "a load finished"
         );
-        slot.generation = generation;
         slot.swept_at_build = None;
         // What the load asked for and did not get stays asked: a picture that
         // failed is not fetched again by the sweep that follows each frame.
@@ -1388,7 +1655,6 @@ impl PageWorld {
             })
             .unwrap_or_default();
         if let Some(page) = slot.page.as_mut() {
-            page.set_scroll(scroll);
             // A focus the load's scripts asked for — a sign-in page focusing
             // its first field — is the page's once it is built.
             if let Some(scripts) = slot.scripts.as_mut() {

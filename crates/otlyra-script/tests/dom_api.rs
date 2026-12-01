@@ -44,6 +44,10 @@ const HARNESS: &str = r"<script>
 /// Parse `body` after the harness, run its scripts to a standstill, and return
 /// what they printed.
 fn run(body: &str) -> Vec<String> {
+    run_with_budget(body, Duration::from_millis(100))
+}
+
+fn run_with_budget(body: &str, budget: Duration) -> Vec<String> {
     let sink = Arc::new(Captured::default());
     let handle: ConsoleSinkHandle = Arc::clone(&sink) as ConsoleSinkHandle;
     let mut parser = HtmlParser::new().with_script_runner(Box::new(PageScripts::with_console(
@@ -57,7 +61,7 @@ fn run(body: &str) -> Vec<String> {
         parser.skip_script(&mut document);
     }
     if let Some(mut runner) = parser.finish(&mut document) {
-        runner.settle(&mut document, Duration::from_millis(100));
+        runner.settle(&mut document, budget);
     }
     sink.lines
         .lock()
@@ -107,6 +111,90 @@ fn inner_html_replaces_nodes_and_serializes_markup_without_losing_old_wrappers()
   check('void elements have no serialized contents', image.outerHTML, '<img>');
 </script>"#);
     assert_all_ok(&lines, 12);
+}
+
+#[test]
+fn constraint_validation_tracks_the_same_control_state_as_the_document() {
+    let lines = run(r#"<form id=editor>
+          <input id=titleField required maxlength=1>
+          <fieldset disabled><input id=disabledField required></fieldset>
+          <textarea id=readOnlyField required readonly></textarea>
+          <input id=hiddenField type=hidden required>
+        </form>
+        <input id=extra form=editor type=email required>
+        <script>
+          const form = document.getElementById('editor');
+          const title = document.getElementById('titleField');
+          const extra = document.getElementById('extra');
+          const flags = title.validity;
+          check('live native validity', [flags instanceof ValidityState, flags.valueMissing, flags.valid], [true, true, false]);
+          check('validation message', title.validationMessage.length > 0, true);
+          check('barred fields', ['disabledField', 'readOnlyField', 'hiddenField'].map(id => {
+            const field = document.getElementById(id);
+            return [field.willValidate, field.checkValidity(), field.validationMessage];
+          }), [[false,true,''],[false,true,''],[false,true,'']]);
+
+          const events = [];
+          title.addEventListener('invalid', event => {
+            events.push([event.target.id, event.bubbles, event.cancelable]);
+            event.preventDefault();
+          });
+          extra.addEventListener('invalid', event => events.push([event.target.id, event.bubbles, event.cancelable]));
+          form.addEventListener('invalid', () => events.push('bubbled'));
+          check('checkValidity ignores cancellation and includes associated fields', form.checkValidity(), false);
+          check('invalid events in tree order', events, [['titleField',false,true],['extra',false,true]]);
+          check('report still returns false', title.reportValidity(), false);
+          check('canceled reports do not mark a field', title.matches(':user-invalid'), false);
+
+          title.value = 'Long enough';
+          check('a saved object stays live; script does not trigger maxlength', [flags === title.validity, flags.valueMissing, flags.tooLong, flags.valid], [true,false,false,true]);
+          check('selector APIs read live form state', [title.matches(':invalid'), title.closest(':invalid'), document.querySelector(':invalid') === extra], [false,null,true]);
+          extra.value = 'not-an-address';
+          check('email mismatch', [extra.validity.typeMismatch, extra.checkValidity()], [true,false]);
+          extra.value = 'person@localhost';
+          check('valid fields', form.checkValidity(), true);
+          title.setCustomValidity('Choose a different title');
+          check('custom error', [flags.customError, flags.valid, title.validationMessage], [true,false,'Choose a different title']);
+          title.setCustomValidity('');
+          check('custom error cleared', [flags.customError, flags.valid, title.validationMessage], [false,true,'']);
+          const detached = document.createElement('form');
+          detached.appendChild(document.createElement('input')).required = true;
+          check('detached form still owns nested fields', detached.checkValidity(), false);
+        </script>"#);
+    assert_all_ok(&lines, 14);
+}
+
+#[test]
+fn request_submit_validates_before_the_submit_event_unless_asked_not_to() {
+    let lines = run(r#"<form id=f>
+          <input required>
+          <button id=regular>Send</button>
+          <button id=skip formnovalidate>Skip validation</button>
+        </form>
+        <script>
+          const form = document.getElementById('f');
+          const regular = document.getElementById('regular');
+          const skip = document.getElementById('skip');
+          const field = form.querySelector('input');
+          const order = [];
+          field.addEventListener('invalid', () => {
+            order.push('invalid');
+            form.requestSubmit();
+          });
+          form.addEventListener('submit', event => {
+            order.push('submit');
+            event.preventDefault();
+          });
+          form.requestSubmit(regular);
+          check('invalid submission did not fire submit', order, ['invalid']);
+          check('uncanceled validation reports to the field', field.matches(':user-invalid'), true);
+          form.requestSubmit(skip);
+          check('submitter can skip validation', order, ['invalid','submit']);
+          form.noValidate = true;
+          form.requestSubmit();
+          check('form opt-out also applies without a submitter', order, ['invalid','submit','submit']);
+        </script>"#);
+    assert_all_ok(&lines, 4);
 }
 
 #[test]
@@ -384,6 +472,50 @@ fn attributes_keep_their_case_where_the_namespace_says_so() {
   check('style writes the attribute', d.getAttribute('style').includes('background-color: blue'), true);
 </script>"#);
     assert_all_ok(&lines, 25);
+}
+
+#[test]
+fn cssom_display_uses_canonical_values_and_preserves_other_inline_declarations() {
+    let lines = run(
+        r#"<div id=d style='content: "a;display: inline"; display: flex inline; color: red'></div>
+        <script>
+          const element = document.getElementById('d');
+          const style = element.style;
+          check('authored display is canonical', style.display, 'inline-flex');
+          style.display = '  GRID /* spacer */ BLOCK ';
+          check('CSSOM writes one normalized value', [style.display, style.getPropertyValue('display')], ['grid','grid']);
+          check('unrelated source is retained', element.getAttribute('style').includes('content: "a;display: inline";'), true);
+          const last = element.getAttribute('style');
+          style.display = 'flex inline flex';
+          style.setProperty('display', 'none !important');
+          check('invalid edits do not replace the declaration', [style.display, element.getAttribute('style')], ['grid',last]);
+          style.setProperty('display', 'flow-root inline', 'IMPORTANT');
+          check('priority is separate from the value', [style.display, style.getPropertyPriority('display')], ['inline-block','important']);
+          check('removing returns the canonical value', [style.removeProperty('display'), style.display], ['inline-block','']);
+          check('feature detection agrees with the parser', [CSS.supports('display','inline grid'), CSS.supports('(display: grid block)'), CSS.supports('display','invalid'), CSS.supports('display','run-in')], [true,true,false,false]);
+          element.setAttribute('style', 'display: block flow; display: invalid');
+          check('a later invalid declaration does not hide a valid one', style.display, 'block');
+        </script>"#,
+    );
+    assert_all_ok(&lines, 8);
+}
+
+#[test]
+fn stylesheet_rules_have_their_real_cssstylerule_prototype() {
+    let lines = run(
+        r#"<style id=sheet>.first { color: red } /* grouped */ @media print { .second { color: blue } }</style>
+        <script>
+          const sheet = document.getElementById('sheet').sheet;
+          const styleRule = sheet.cssRules[0];
+          const mediaRule = sheet.cssRules[1];
+          check('a qualified rule has the CSSStyleRule prototype', [styleRule instanceof CSSStyleRule, styleRule instanceof CSSRule], [true,true]);
+          check('its selector and parent come from the sheet', [styleRule.selectorText, styleRule.parentStyleSheet === sheet, styleRule.type], ['.first',true,1]);
+          check('an at-rule is not a CSSStyleRule', [mediaRule instanceof CSSStyleRule, mediaRule instanceof CSSRule, mediaRule.type], [false,true,4]);
+          sheet.insertRule('.third { display: grid }', 0);
+          check('inserted rules use the same interface', [sheet.cssRules[0] instanceof CSSStyleRule, sheet.cssRules[0].selectorText], [true,'.third']);
+        </script>"#,
+    );
+    assert_all_ok(&lines, 4);
 }
 
 #[test]
@@ -871,7 +1003,8 @@ fn an_error_event_carries_the_exception() {
 
 #[test]
 fn indexed_db_keeps_records_for_the_document() {
-    let lines = run(r#"<script>
+    let lines = run_with_budget(
+        r#"<script>
   const promised = (request) => new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
@@ -922,8 +1055,72 @@ fn indexed_db_keeps_records_for_the_document() {
     check('an unhandled error aborts and the write is undone', [errorName, after.text], ['ConstraintError', 'a']);
     check('cmp orders keys by type', [indexedDB.cmp(1, 'a'), indexedDB.cmp(['a'], 'a'), indexedDB.cmp(2, 2)], [-1, 1, 0]);
   }).catch((error) => check('no failure', String(error), ''));
-</script>"#);
+</script>"#,
+        Duration::from_secs(1),
+    );
     assert_all_ok(&lines, 9);
+}
+
+#[test]
+fn indexed_db_shared_snapshots_keep_structured_clone_values_and_hide_the_bridge() {
+    let lines = run_with_budget(
+        r#"<script>
+  check('native bridge stays private', [
+    typeof Document.__indexedDbRead,
+    typeof Document.__indexedDbCompareAndSwap,
+    typeof Document.__indexedDbNames
+  ], ['undefined', 'undefined', 'undefined']);
+  const result = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const done = (tx) => new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+  (async () => {
+    const name = 'unicode "🧪"\n';
+    const open = indexedDB.open(name);
+    open.onupgradeneeded = () => open.result.createObjectStore('records');
+    let db = await result(open);
+    const buffer = new ArrayBuffer(4);
+    const view = new Uint8Array(buffer);
+    view.set([3, 5, 7, 9]);
+    const secondView = new DataView(buffer, 1, 2);
+    const value = { buffer, view, secondView, special: [-0, NaN, Infinity, 1234567890123456789n],
+      date: new Date(NaN), map: new Map() };
+    value.self = value;
+    value.map.set('root', value);
+    const write = db.transaction('records', 'readwrite');
+    const written = done(write);
+    const records = write.objectStore('records');
+    await result(records.put(value, 'rich'));
+    throwsDom('functions cannot be stored', () => records.put(() => {}, 'rejected'), 'DataCloneError');
+    await written;
+    db.close();
+    db = await result(indexedDB.open(name));
+    const read = db.transaction('records').objectStore('records');
+    const restored = await result(read.get('rich'));
+    check('cycles and maps survived commit', [restored.self === restored, restored.map.get('root') === restored], [true, true]);
+    check('binary data and view aliases survived', [
+      restored.buffer === restored.view.buffer,
+      restored.buffer === restored.secondView.buffer,
+      [...restored.view], restored.secondView.getUint8(0)
+    ], [true, true, [3, 5, 7, 9], 5]);
+    check('special numbers and invalid dates survived', [
+      Object.is(restored.special[0], -0), Number.isNaN(restored.special[1]),
+      restored.special[2] === Infinity, restored.special[3] === 1234567890123456789n,
+      Number.isNaN(restored.date.getTime())
+    ], [true, true, true, true, true]);
+    check('the database name retained its characters', (await indexedDB.databases()).map((item) => item.name), [name]);
+    db.close();
+    await result(indexedDB.deleteDatabase(name));
+    check('deletion removes the database from enumeration', await indexedDB.databases(), []);
+  })().catch((error) => check('no failure', String(error), ''));
+</script>"#,
+        Duration::from_secs(1),
+    );
+    assert_all_ok(&lines, 7);
 }
 
 #[test]

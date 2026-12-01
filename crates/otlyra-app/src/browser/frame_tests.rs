@@ -122,3 +122,61 @@ fn a_document_that_refuses_to_be_framed_is_not_shown() {
     let page = browser.world.page(tab).expect("the framing page");
     assert_eq!(page.picture_source(iframe(page.document())), None);
 }
+
+#[test]
+fn session_storage_shares_same_origin_frames_but_not_other_tabs_or_origins() {
+    struct StorageFrames;
+    impl Loader for StorageFrames {
+        fn load(&self, url: &str) -> Result<Loaded, String> {
+            let html = if url == "https://session.example/" {
+                r#"<!doctype html><script>sessionStorage.setItem("shared", "parent");</script>
+                   <iframe src="/child"></iframe><iframe src="https://other.example/child"></iframe>"#
+            } else {
+                r#"<!doctype html><script>document.documentElement.setAttribute(
+                   "data-session", sessionStorage.getItem("shared") || "missing");</script>"#
+            };
+            Ok(Loaded {
+                bytes: html.as_bytes().to_vec(),
+                content_type: Some("text/html".into()),
+                final_url: url.into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn marker(document: &Document) -> Option<&str> {
+        document.attr(
+            document.first_element_child(document.root())?,
+            "data-session",
+        )
+    }
+
+    tests::on_content_stack(|| {
+        let mut browser = Browser::new(StorageFrames);
+        load(&mut browser, "https://session.example/");
+        let mut origins: Vec<_> = browser
+            .world
+            .frame_sizes()
+            .into_iter()
+            .map(|(frame, _)| {
+                let page = browser.world.page(frame).expect("a loaded frame");
+                (
+                    page.url().host_str().unwrap(),
+                    marker(page.document()).unwrap(),
+                )
+            })
+            .collect();
+        origins.sort_unstable();
+        assert_eq!(
+            origins,
+            [("other.example", "missing"), ("session.example", "parent")]
+        );
+
+        browser.new_tab();
+        load(&mut browser, "https://session.example/child");
+        assert_eq!(
+            marker(browser.active_page().unwrap().document()),
+            Some("missing")
+        );
+    });
+}

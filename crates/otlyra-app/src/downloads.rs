@@ -38,6 +38,20 @@ use crate::widget::{
     Overflow, Padding, Rect, Scroll, Size, Stack, fill_rounded,
 };
 
+mod automation;
+pub(crate) use automation::AutomationDirectory;
+
+/// Socket clients can neither use the platform's default directory nor start a
+/// native Save As dialog. Their explicit approval is scoped to one directory.
+#[derive(Clone, Default)]
+pub(crate) enum DownloadPolicy {
+    #[default]
+    Native,
+    Confirm,
+    Deny,
+    Allow(AutomationDirectory),
+}
+
 /// The most attachment data retained by one browser session.
 ///
 /// The network layer caps one response at 32 MiB. Four maximum-sized downloads
@@ -129,6 +143,7 @@ impl Download {
 /// Completed attachments owned by the browser rather than by any one tab.
 #[derive(Default)]
 pub struct DownloadStore {
+    pub(crate) policy: DownloadPolicy,
     entries: Vec<Download>,
     bytes: usize,
     revision: u64,
@@ -371,6 +386,20 @@ impl DownloadWriter {
     /// Start writing `bytes` to `destination` and return immediately.
     pub fn save(&self, id: DownloadId, destination: Destination, bytes: Arc<[u8]>) {
         self.launch(id, write(destination, bytes));
+    }
+
+    pub(crate) fn save_automated(
+        &self,
+        id: DownloadId,
+        directory: AutomationDirectory,
+        filename: String,
+        bytes: Arc<[u8]>,
+    ) {
+        self.launch(id, async move {
+            tokio::task::spawn_blocking(move || directory.write(&filename, bytes.as_ref()))
+                .await
+                .map_err(|error| error.to_string())?
+        });
     }
 
     fn launch(
@@ -1262,6 +1291,75 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automated_writes_do_not_replace_existing_files_or_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("bidi-save");
+        let target = scratch.path().join("trusted");
+        std::fs::create_dir(&target).unwrap();
+        let outside = scratch.path().join("outside");
+        symlink(&outside, target.join("note.txt")).unwrap();
+        std::fs::write(target.join("note (1).txt"), b"keep").unwrap();
+
+        let scope = AutomationDirectory::open(&target).unwrap();
+        assert_eq!(
+            scope.write("../../note.txt", b"downloaded").unwrap(),
+            target.canonicalize().unwrap().join("note (2).txt")
+        );
+        assert_eq!(
+            std::fs::read(target.join("note (2).txt")).unwrap(),
+            b"downloaded"
+        );
+        assert_eq!(std::fs::read(target.join("note (1).txt")).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read_link(target.join("note.txt")).unwrap(),
+            outside
+        );
+        assert!(!outside.exists());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_automated_downloads_publish_whole_distinct_files() {
+        let scratch = Scratch::new("bidi-save-concurrent");
+        let directory = AutomationDirectory::open(scratch.path()).unwrap();
+        let results = std::thread::scope(|scope| {
+            let one = scope.spawn(|| directory.write("report.txt", b"first").unwrap());
+            let two = scope.spawn(|| directory.write("report.txt", b"second").unwrap());
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+
+        assert_ne!(results[0], results[1]);
+        assert_eq!(std::fs::read(&results[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&results[1]).unwrap(), b"second");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_authorized_destination_cannot_redirect_a_save() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("bidi-save-replaced");
+        let target = scratch.path().join("trusted");
+        let old = scratch.path().join("old");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let scope = AutomationDirectory::open(&target).unwrap();
+        assert!(scope.matches(&target));
+        assert!(scope.matches(&target.canonicalize().unwrap()));
+        assert!(!scope.matches(&outside));
+        std::fs::rename(&target, &old).unwrap();
+        symlink(&outside, &target).unwrap();
+
+        assert!(!scope.matches(&target));
+        assert!(scope.write("note.txt", b"must not land").is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0);
     }
 
     fn payload(bytes: &[u8]) -> Arc<[u8]> {

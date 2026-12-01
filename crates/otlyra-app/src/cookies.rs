@@ -42,6 +42,7 @@
 //! whoever ran them — and cookies are the one store where that would be somebody's
 //! signed-in session.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -364,9 +365,9 @@ impl Drop for CookieStore {
 pub enum Action {
     /// Nothing.
     None,
-    /// Throw away everything one site is keeping.
+    /// Throw away one site's cookies and web storage.
     ClearSite(String),
-    /// Throw away everything.
+    /// Throw away all cookies and web storage.
     Clear,
     /// Leave the surface.
     Close,
@@ -382,15 +383,34 @@ const CONTENT_WIDTH: f64 = 680.0;
 struct Drawn {
     rect: Rect,
     revision: u64,
+    storage_sites: BTreeMap<String, SiteStorage>,
     scroll: f64,
     pointer: (f64, f64),
     focus: Option<FocusId>,
 }
 
-/// One site, and everything it is keeping here.
+/// Whether one site has Web Storage. The surface never receives keys or values.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SiteStorage {
+    /// Persistent or in-memory `localStorage`.
+    pub(crate) local: bool,
+    /// `sessionStorage` in at least one open context.
+    pub(crate) session: bool,
+}
+
+/// The site under which this origin's cookies and Web Storage are listed.
+pub(crate) fn storage_site(origin: &str) -> Option<String> {
+    let url = url::Url::parse(origin).ok()?;
+    url.host_str()
+        .map(otlyra_net::cookie::site_of)
+        .map(str::to_owned)
+}
+
+/// One site's cookies and the kinds of Web Storage it keeps.
 struct Site {
     name: String,
     cookies: Vec<Cookie>,
+    storage: SiteStorage,
 }
 
 /// The jar as a surface: who is keeping what, and a way to be rid of it.
@@ -563,7 +583,7 @@ impl CookiesSurface {
         root.event(event, &mut cx).unwrap_or(Action::None)
     }
 
-    /// Paint the page into `rect`, in window coordinates.
+    /// Paint a cookie-only view into `rect`, in window coordinates.
     pub fn build_display_list(
         &mut self,
         rect: Rect,
@@ -571,9 +591,22 @@ impl CookiesSurface {
         text: &mut TextEngine,
         out: &mut DisplayList,
     ) {
+        self.build_with_storage(rect, store, BTreeMap::new(), text, out);
+    }
+
+    /// Paint the browser's cookie and Web Storage site list.
+    pub(crate) fn build_with_storage(
+        &mut self,
+        rect: Rect,
+        store: &CookieStore,
+        storage_sites: BTreeMap<String, SiteStorage>,
+        text: &mut TextEngine,
+        out: &mut DisplayList,
+    ) {
         let drawn = Drawn {
             rect,
             revision: store.with(|jar| jar.revision()),
+            storage_sites,
             scroll: self.scroll,
             pointer: self.pointer,
             focus: self.focused,
@@ -588,7 +621,7 @@ impl CookiesSurface {
 
         // Read out from under the lock once, rather than holding it across a
         // measure, a place and a draw.
-        let sites = store.with(|jar| by_site(jar.all()));
+        let sites = store.with(|jar| by_site(jar.all(), &drawn.storage_sites));
 
         self.builds += 1;
         let mut built = DisplayList::new();
@@ -618,11 +651,14 @@ impl CookiesSurface {
         if sites.is_empty() {
             rows.push(Box::new(Padding::new(
                 Insets::all(theme.inset * 2.0),
-                Box::new(Align::centre(Box::new(Label::new(
-                    "No site is keeping anything here.",
-                    theme.font_size,
-                    theme.ink_dim,
-                )))),
+                Box::new(Align::centre(Box::new(
+                    Label::new(
+                        "No site is keeping anything here.",
+                        theme.font_size,
+                        theme.ink_dim,
+                    )
+                    .described(),
+                ))),
             )));
         } else {
             for site in sites {
@@ -656,7 +692,7 @@ impl CookiesSurface {
         ))
     }
 
-    fn header(&self, theme: &Theme, focus: &Focus, has_cookies: bool) -> Child<Action> {
+    fn header(&self, theme: &Theme, focus: &Focus, has_data: bool) -> Child<Action> {
         let title: Child<Action> = Box::new(Align::left(Box::new(Label::new(
             "Cookies",
             theme.font_size + 3.0,
@@ -673,13 +709,18 @@ impl CookiesSurface {
                         theme.gap,
                         vec![
                             Box::new(Flex::new(1.0, title)),
-                            Box::new(Align::centre(controls::button(
-                                theme,
-                                focus,
-                                Action::Clear,
-                                "Remove all",
-                                Emphasis::Danger,
-                                has_cookies,
+                            Box::new(Align::centre(Box::new(
+                                crate::widget::Named::instead_of_its_own(
+                                    "Remove all cookies and web storage",
+                                    controls::button(
+                                        theme,
+                                        focus,
+                                        Action::Clear,
+                                        "Remove all",
+                                        Emphasis::Danger,
+                                        has_data,
+                                    ),
+                                ),
                             ))),
                             Box::new(Align::centre(controls::button(
                                 theme,
@@ -706,15 +747,21 @@ impl CookiesSurface {
             Elide::End,
         ))));
         let count = site.cookies.len();
-        let summary: Child<Action> = Box::new(Align::left(Box::new(Label::new(
-            if count == 1 {
-                "1 cookie".to_owned()
-            } else {
-                format!("{count} cookies")
-            },
-            theme.font_size_small,
-            theme.ink_dim,
-        ))));
+        let mut kinds = Vec::new();
+        match count {
+            0 => {}
+            1 => kinds.push("1 cookie".to_owned()),
+            _ => kinds.push(format!("{count} cookies")),
+        }
+        if site.storage.local {
+            kinds.push("Local storage".to_owned());
+        }
+        if site.storage.session {
+            kinds.push("Session storage".to_owned());
+        }
+        let summary: Child<Action> = Box::new(Align::left(Box::new(
+            Label::new(kinds.join(" · "), theme.font_size_small, theme.ink_dim).described(),
+        )));
 
         let head: Child<Action> = Box::new(Stack::row(
             theme.inset,
@@ -728,7 +775,7 @@ impl CookiesSurface {
                 // site it is the Remove of.
                 Box::new(Align::centre(Box::new(
                     crate::widget::Named::instead_of_its_own(
-                        format!("Remove everything {} is keeping", site.name),
+                        format!("Remove cookies and web storage for {}", site.name),
                         controls::button(
                             theme,
                             focus,
@@ -804,26 +851,26 @@ fn describe(cookie: &Cookie) -> String {
     said
 }
 
-/// The cookies grouped by the site that set them, alphabetically, and each site's
-/// own sorted by name so the list does not reshuffle as they are re-sent.
-fn by_site(cookies: &[Cookie]) -> Vec<Site> {
-    let mut sites: Vec<Site> = Vec::new();
+/// List both sources by site in alphabetical order, then cookies by name and path.
+fn by_site(cookies: &[Cookie], storage: &BTreeMap<String, SiteStorage>) -> Vec<Site> {
+    let mut sites: BTreeMap<&str, Vec<Cookie>> = storage
+        .keys()
+        .map(|name| (name.as_str(), Vec::new()))
+        .collect();
     for cookie in cookies {
-        let name = cookie.site();
-        match sites.iter_mut().find(|site| site.name == name) {
-            Some(site) => site.cookies.push(cookie.clone()),
-            None => sites.push(Site {
-                name: name.to_owned(),
-                cookies: vec![cookie.clone()],
-            }),
-        }
-    }
-    sites.sort_by(|one, other| one.name.cmp(&other.name));
-    for site in &mut sites {
-        site.cookies
-            .sort_by(|one, other| one.name.cmp(&other.name).then(one.path.cmp(&other.path)));
+        sites.entry(cookie.site()).or_default().push(cookie.clone());
     }
     sites
+        .into_iter()
+        .map(|(name, mut cookies)| {
+            cookies.sort_by(|one, other| one.name.cmp(&other.name).then(one.path.cmp(&other.path)));
+            Site {
+                name: name.to_owned(),
+                cookies,
+                storage: storage.get(name).copied().unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 /// The jar as `document.cookie` reaches it: from the page's own thread, for
@@ -1059,7 +1106,7 @@ mod tests {
     #[test]
     fn cookies_are_grouped_by_site() {
         let store = filled();
-        let sites = store.with(|jar| by_site(jar.all()));
+        let sites = store.with(|jar| by_site(jar.all(), &BTreeMap::new()));
         assert_eq!(
             sites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["example.com", "tracker.test"]
@@ -1130,14 +1177,14 @@ mod tests {
         // is the whole of what something that cannot see the row has to go on.
         let names: Vec<&str> = described
             .iter()
-            .filter(|node| node.label.starts_with("Remove everything"))
+            .filter(|node| node.label.starts_with("Remove cookies and web storage for"))
             .map(|node| node.label.as_str())
             .collect();
         assert_eq!(
             names,
             [
-                "Remove everything example.com is keeping",
-                "Remove everything tracker.test is keeping"
+                "Remove cookies and web storage for example.com",
+                "Remove cookies and web storage for tracker.test"
             ]
         );
     }
@@ -1150,7 +1197,7 @@ mod tests {
         assert_eq!(store.with(|jar| jar.len()), 3);
         assert_eq!(
             store
-                .with(|jar| by_site(jar.all()))
+                .with(|jar| by_site(jar.all(), &BTreeMap::new()))
                 .iter()
                 .map(|s| s.name.clone())
                 .collect::<Vec<_>>(),
@@ -1167,7 +1214,7 @@ mod tests {
         let described = drawn(&mut surface, &empty);
         let remove_all = described
             .iter()
-            .find(|node| node.label == "Remove all")
+            .find(|node| node.label == "Remove all cookies and web storage")
             .expect("the button is there");
         assert!(!remove_all.enabled, "nothing to remove");
 
@@ -1175,7 +1222,7 @@ mod tests {
         let described = drawn(&mut surface, &filled());
         let remove_all = described
             .iter()
-            .find(|node| node.label == "Remove all")
+            .find(|node| node.label == "Remove all cookies and web storage")
             .expect("the button is there");
         assert!(remove_all.enabled, "and something to remove when there is");
     }

@@ -261,10 +261,7 @@ impl Browser {
                 // A site's data is its storage as much as its cookies: a
                 // token left in `localStorage` signs the reader back in.
                 self.world.forget_storage(|origin| {
-                    url::Url::parse(origin)
-                        .ok()
-                        .and_then(|url| url.host_str().map(str::to_owned))
-                        .is_some_and(|host| otlyra_net::cookie::site_of(&host) == site)
+                    crate::cookies::storage_site(origin).is_some_and(|owner| owner == site)
                 });
                 // Immediately, not at the next fetch: a person who asked to be rid
                 // of something should not have it on the disk while they read the
@@ -285,6 +282,11 @@ impl Browser {
     pub(super) fn handle_downloads_action(&mut self, action: downloads::Action) {
         match action {
             downloads::Action::Clear => self.downloads.clear(),
+            downloads::Action::Save(id) | downloads::Action::Retry(id)
+                if !matches!(self.downloads.policy, downloads::DownloadPolicy::Native) =>
+            {
+                self.save_automated_download(id);
+            }
             downloads::Action::Save(id) => {
                 if let Some(sender) = &self.native_requests {
                     if let Some(download) = self.downloads.get(id) {

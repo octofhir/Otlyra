@@ -97,6 +97,7 @@ impl Browser {
     /// every region draws from. Both `paint` and `compose` start here, so they
     /// cannot disagree about what this frame is.
     pub(super) fn frame_geom(&mut self, viewport: Viewport) -> FrameGeom {
+        self.early_render_token = None;
         let width = viewport.logical_width();
         let height = viewport.logical_height();
         self.last_width = width;
@@ -178,9 +179,10 @@ impl Browser {
                     );
                 }
                 SystemPage::Cookies => {
-                    self.cookies_page.build_display_list(
+                    self.cookies_page.build_with_storage(
                         content,
                         &self.cookies,
+                        self.world.storage_sites(),
                         &mut self.text,
                         &mut list,
                     );
@@ -215,8 +217,9 @@ impl Browser {
             // up lands the page under the chrome rather than under a chrome the
             // zoom has moved.
             let zoom = f64::from(self.zoom);
+            let tab = self.tabs[self.active].id;
+            self.world.sync_loaded_styles(tab);
             let logical = {
-                let tab = self.tabs[self.active].id;
                 let (page, text) = self.world.page_and_text(tab).expect("a page");
                 page.set_text_scale(g.text_scale);
                 page.set_color_scheme(g.page_scheme);
@@ -227,18 +230,35 @@ impl Browser {
                     (g.top / zoom) as f32,
                 )
             };
+            if g.width > 0.0
+                && g.content_height > 0.0
+                && let Some(document) = self.world.early_render_token(tab)
+            {
+                self.early_render_token = Some((tab, document));
+            }
             self.scaled_page(logical, g.scale_factor * zoom)
         } else {
             let mut list = otlyra_gfx::DisplayList::new();
-            crate::ui::paint_blank_page(
-                &mut list,
-                &self.theme,
-                g.width,
-                g.height,
-                self.tabs[self.active].error.as_deref(),
-                self.mark.as_ref(),
-                &mut self.text,
-            );
+            let tab = &self.tabs[self.active];
+            if self.interface && self.world.loading(tab.id) {
+                crate::ui::paint_waiting_page(
+                    &mut list,
+                    &self.theme,
+                    g.width,
+                    g.height,
+                    &mut self.text,
+                );
+            } else {
+                crate::ui::paint_blank_page(
+                    &mut list,
+                    &self.theme,
+                    g.width,
+                    g.height,
+                    tab.error.as_deref(),
+                    self.mark.as_ref(),
+                    &mut self.text,
+                );
+            }
             list.transform(g.scale);
             Arc::new(list)
         }
@@ -385,13 +405,17 @@ impl Browser {
             self.cookies_page.builds().hash(&mut hasher);
             self.cache_page.builds().hash(&mut hasher);
             self.about.builds().hash(&mut hasher);
-        } else if let Some(page) = self.world.page(tab.id) {
+        } else if let Some(page) = self.world.page(tab.id)
+            && !self.world.blocked_on_style(tab.id)
+        {
             1u8.hash(&mut hasher);
+            self.world.page_generation(tab.id).hash(&mut hasher);
             page.builds().hash(&mut hasher);
             // The same list scrolled is a different picture.
             page.scrolls().hash(&mut hasher);
         } else {
             2u8.hash(&mut hasher);
+            self.world.loading(tab.id).hash(&mut hasher);
             tab.error.hash(&mut hasher);
             g.width.to_bits().hash(&mut hasher);
             g.height.to_bits().hash(&mut hasher);

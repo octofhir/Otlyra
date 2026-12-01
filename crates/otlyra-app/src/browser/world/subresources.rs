@@ -235,31 +235,36 @@ impl PageWorld {
             // Absolute already: every sheet resolved its own `url()`s as it was
             // parsed. The document is still asked whether it may reach them.
             let document = page.url().to_string();
-            let wanted: Vec<String> = page
-                .wanted_pictures()
-                .into_iter()
-                .filter(|url| !self.background_requests.contains_key(url))
-                .take(IMAGE_LIMIT)
-                .collect();
+            let wanted = page.wanted_pictures();
+            let mut remaining = IMAGE_LIMIT;
 
             for url in wanted {
-                if let Some(picture) = self.images.get(&url) {
-                    if let Some(page) = self.page_mut(tab) {
-                        page.set_picture(url.clone(), picture);
-                    }
-                    self.background_requests.insert(url, tab);
+                if remaining == 0 {
+                    break;
+                }
+                if !self
+                    .background_requests
+                    .entry(tab)
+                    .or_default()
+                    .insert(url.clone())
+                {
                     continue;
                 }
+                remaining -= 1;
+                // Check this document's policy even when another document has
+                // already cached the decoded image.
                 let reachable =
                     url::Url::parse(&url).is_ok_and(|target| Self::may_reach(&document, &target));
                 if !reachable {
-                    // Recorded anyway: a picture that may not be fetched must not be
-                    // asked for again on every frame.
-                    self.background_requests.insert(url, tab);
+                    continue;
+                }
+                if let Some(picture) = self.images.get(&url) {
+                    if let Some(page) = self.page_mut(tab) {
+                        page.set_picture(url, picture);
+                    }
                     continue;
                 }
                 let id = self.fetcher.request_for(tab.0, &url, ResourceKind::Image);
-                self.background_requests.insert(url.clone(), tab);
                 self.background_fetches.insert(id, (tab, url));
             }
         }

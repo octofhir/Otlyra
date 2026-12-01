@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>First visible frame benchmark</title>
+<link rel="stylesheet" href="base.css">
+<script>
+  window.benchmarkEvents = [];
+  window.benchmarkMark = function (name) {
+    benchmarkEvents.push([name, Math.round(performance.now())]);
+  };
+  benchmarkMark('inline');
+  document.addEventListener('DOMContentLoaded', function () { benchmarkMark('DOMContentLoaded'); });
+  window.addEventListener('load', function () {
+    benchmarkMark('load');
+    // Send client marks after the critical path. Arrival itself is not a paint mark.
+    var image = new Image();
+    image.src = 'events?marks=' + encodeURIComponent(JSON.stringify(benchmarkEvents));
+    window.benchmarkEventImage = image;
+  });
+</script>
+<script defer src="work.js"></script>
+<h1>First visible frame benchmark</h1>
+<div class="markers" aria-hidden="true"><div id="marker-a"></div><div id="marker-b"></div></div>
+<p id="status">Waiting for deferred script</p>

@@ -3560,6 +3560,7 @@ dependencies = [
  "otlyra-text",
  "png",
  "rfd",
+ "rustix",
  "security-framework",
  "serde_json",
  "thiserror 2.0.19",

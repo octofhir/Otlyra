@@ -3,18 +3,14 @@
 <meta charset="utf-8">
 <title>Set a display name</title>
 <h1>Set a display name</h1>
-<form id="profile-form" action="confirmation.html" method="get" novalidate>
+<form action="confirmation.html" method="get">
   <label for="display-name">Display name</label>
-  <input id="display-name" name="name">
+  <input id="display-name" name="name" required>
   <button id="continue" type="submit">Continue</button>
 </form>
 <p id="feedback" aria-live="polite"></p>
 <script>
-  const form = document.querySelector("#profile-form");
-  form.addEventListener("submit", (event) => {
-    if (!document.querySelector("#display-name").value.trim()) {
-      event.preventDefault();
-      document.querySelector("#feedback").textContent = "Enter a display name.";
-    }
+  document.querySelector("#display-name").addEventListener("invalid", () => {
+    document.querySelector("#feedback").textContent = "Enter a display name.";
   });
 </script>

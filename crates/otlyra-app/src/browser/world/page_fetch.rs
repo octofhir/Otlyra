@@ -11,7 +11,7 @@
 //! # Contents
 //! - [`PageWorld::fetch_page_requests`] — take and send what every tab asked.
 //! - [`PageWorld::page_response_arrived`] — one answer, back to its page.
-//! - [`readable`] — whether a response is one the page may read.
+//! - [`filtered_kind`] — whether a response is one the page may read.
 //!
 //! # Invariants
 //! - An answer is delivered only to the document that asked: a tab that has
@@ -22,7 +22,7 @@
 //! - Only `GET`, `HEAD` and `POST` are sent; the transport has no others yet,
 //!   and any other method is refused rather than sent as one of them.
 
-use otlyra_html::{PageRequest, PageResponse};
+use otlyra_html::{PageRequest, PageResponse, PageResponseKind};
 
 use super::PageWorld;
 use crate::browser::TabId;
@@ -44,14 +44,6 @@ pub(super) struct PageFetch {
 }
 
 impl PageFetch {
-    /// Carry a request `tab`'s document made while it loaded over to the
-    /// generation the finished load gives the same document.
-    pub(super) fn rebase(&mut self, tab: TabId, from: u64, to: u64) {
-        if self.tab == tab && self.generation == from {
-            self.generation = to;
-        }
-    }
-
     /// Whether this was asked for by `tab`'s page.
     pub(super) fn of(&self, tab: TabId) -> bool {
         self.tab == tab
@@ -161,9 +153,10 @@ impl PageWorld {
             return false;
         }
         let response = fetched.result.and_then(|loaded| {
-            let response = PageResponse {
+            let mut response = PageResponse {
                 status: loaded.status.unwrap_or(200),
                 url: loaded.final_url,
+                kind: PageResponseKind::Basic,
                 headers: loaded
                     .response_headers
                     .into_iter()
@@ -172,7 +165,8 @@ impl PageWorld {
                 body: loaded.bytes,
             };
             if !fetch.script {
-                readable(&fetch.origin, &response)?;
+                response.kind = filtered_kind(&fetch.origin, &response)?;
+                filter_headers(&mut response);
             }
             Ok(response)
         });
@@ -189,27 +183,57 @@ impl PageWorld {
 /// Whether a page at `origin` may read `response` (Fetch §4.9, the CORS
 /// check, as far as a request with no preflight goes): its own origin's
 /// answers always, another's only when it names this origin or `*`.
-pub(super) fn readable(origin: &url::Origin, response: &PageResponse) -> Result<(), String> {
+fn filtered_kind(
+    origin: &url::Origin,
+    response: &PageResponse,
+) -> Result<PageResponseKind, String> {
     let Ok(from) = url::Url::parse(&response.url) else {
         return Err("a response from no address".to_owned());
     };
     if from.origin() == *origin || from.scheme() == "data" {
-        return Ok(());
+        return Ok(PageResponseKind::Basic);
     }
-    let allowed = response
+    let mut origin_headers = response
         .headers
         .iter()
-        .find(|(name, _)| name == "access-control-allow-origin")
+        .filter(|(name, _)| name == "access-control-allow-origin")
         .map(|(_, value)| value.trim());
+    let allowed = origin_headers
+        .next()
+        .filter(|_| origin_headers.next().is_none());
     match allowed {
-        Some("*") => Ok(()),
-        Some(value) if value == origin.ascii_serialization() => Ok(()),
+        Some("*") => Ok(PageResponseKind::Cors),
+        Some(value) if value == origin.ascii_serialization() => Ok(PageResponseKind::Cors),
         _ => Err(format!(
             "{} may not be read from {}: it does not allow this origin",
             response.url,
             origin.ascii_serialization()
         )),
     }
+}
+
+/// Strip cookie-setting headers from all script-readable responses. An allowed
+/// cross-origin response also needs to explicitly expose non-safelisted names.
+fn filter_headers(response: &mut PageResponse) {
+    let exposed: Vec<String> = if response.kind == PageResponseKind::Cors {
+        response
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "access-control-expose-headers")
+            .flat_map(|(_, value)| value.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    response.headers.retain(|(name, _)| match name.as_str() {
+        "set-cookie" | "set-cookie2" => false,
+        _ if response.kind == PageResponseKind::Basic => true,
+        "cache-control" | "content-language" | "content-length" | "content-type" | "expires"
+        | "last-modified" | "pragma" => true,
+        // Do not expand a wildcard without an explicit credentials mode.
+        _ => exposed.contains(name),
+    });
 }
 
 #[cfg(test)]
@@ -220,6 +244,7 @@ mod tests {
         PageResponse {
             status: 200,
             url: url.to_owned(),
+            kind: PageResponseKind::Basic,
             headers: headers
                 .iter()
                 .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
@@ -231,10 +256,17 @@ mod tests {
     #[test]
     fn a_page_reads_its_own_origin_and_what_another_allows_it() {
         let origin = url::Url::parse("https://site.test/page").unwrap().origin();
-        assert!(readable(&origin, &response("https://site.test/api", &[])).is_ok());
-        assert!(readable(&origin, &response("https://other.test/api", &[])).is_err());
+        assert_eq!(
+            filtered_kind(&origin, &response("https://site.test/api", &[])),
+            Ok(PageResponseKind::Basic)
+        );
+        assert_eq!(
+            filtered_kind(&origin, &response("data:,example", &[])),
+            Ok(PageResponseKind::Basic)
+        );
+        assert!(filtered_kind(&origin, &response("https://other.test/api", &[])).is_err());
         assert!(
-            readable(
+            filtered_kind(
                 &origin,
                 &response(
                     "https://other.test/api",
@@ -244,7 +276,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            readable(
+            filtered_kind(
                 &origin,
                 &response(
                     "https://other.test/api",
@@ -254,7 +286,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            readable(
+            filtered_kind(
                 &origin,
                 &response(
                     "https://other.test/api",
@@ -262,6 +294,52 @@ mod tests {
                 )
             )
             .is_err()
+        );
+        assert!(
+            filtered_kind(
+                &origin,
+                &response(
+                    "https://other.test/api",
+                    &[
+                        ("access-control-allow-origin", "https://site.test"),
+                        ("access-control-allow-origin", "https://different.test"),
+                    ]
+                )
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn response_headers_follow_the_filter_without_exposing_cookies() {
+        let mut answer = response(
+            "https://other.test/api",
+            &[
+                ("access-control-allow-origin", "https://site.test"),
+                ("access-control-expose-headers", "X-Public, Set-Cookie, *"),
+                ("access-control-expose-headers", "x-extra"),
+                ("content-type", "text/plain"),
+                ("x-public", "yes"),
+                ("x-extra", "also"),
+                ("x-internal", "not for scripts"),
+                ("set-cookie", "session=secret; HttpOnly"),
+                ("set-cookie2", "session=secret"),
+            ],
+        );
+        let mut basic = answer.clone();
+        filter_headers(&mut basic);
+        assert_eq!(basic.headers.len(), 7);
+        let origin = url::Url::parse("https://site.test/").unwrap().origin();
+        answer.kind = filtered_kind(&origin, &answer).unwrap();
+        assert_eq!(answer.kind, PageResponseKind::Cors);
+        filter_headers(&mut answer);
+        assert_eq!(
+            answer
+                .headers
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["content-type", "x-public", "x-extra"]
         );
     }
 }

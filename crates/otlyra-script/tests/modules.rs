@@ -529,6 +529,7 @@ fn fetch_and_xhr_go_through_the_browser_and_settle_when_it_answers() {
         Ok(otlyra_html::PageResponse {
             status,
             url: url.to_owned(),
+            kind: otlyra_html::PageResponseKind::Basic,
             headers: headers
                 .iter()
                 .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
@@ -567,6 +568,72 @@ fn fetch_and_xhr_go_through_the_browser_and_settle_when_it_answers() {
             "failed TypeError",
             "xhr 200 OK hello 1234 fake",
         ]
+    );
+}
+
+#[test]
+fn fetched_responses_preserve_their_filter_headers_and_binary_body() {
+    let mut page = Page::parse(
+        r#"<script>
+          const bytes = (buffer) => new Uint8Array(buffer).join(',');
+          const stopEdit = (headers) => {
+            try { headers.set('x-test', 'changed'); return false; }
+            catch (e) { return e instanceof TypeError; }
+          };
+          const original = new Response('fresh');
+          original.headers.set('x-test', 'allowed');
+          console.log('constructed', original.type, original.headers.get('x-test'));
+          fetch('/binary').then(async (reply) => {
+            const copy = reply.clone();
+            console.log('fetched', reply.type, copy.type, copy.url, copy.redirected,
+              reply.headers.get('content-type'), stopEdit(reply.headers), stopEdit(copy.headers));
+            console.log('fetch bytes', bytes(await reply.arrayBuffer()), bytes(await copy.arrayBuffer()));
+          });
+          const xhr = new XMLHttpRequest();
+          xhr.open('GET', '/binary');
+          xhr.responseType = 'arraybuffer';
+          xhr.onload = () => console.log('xhr bytes', bytes(xhr.response));
+          xhr.send();
+        </script>"#,
+        &[],
+    );
+    page.finish();
+    let requests = page.runner().take_page_requests();
+    assert_eq!(requests.len(), 2);
+    let mut document = std::mem::take(&mut page.document);
+    for request in requests {
+        page.runner().deliver_page_response(
+            &mut document,
+            request.id,
+            Ok(otlyra_html::PageResponse {
+                status: 200,
+                url: "https://different.example/final".to_owned(),
+                kind: otlyra_html::PageResponseKind::Cors,
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body: vec![0, 255, 128, 65],
+            }),
+        );
+    }
+    page.document = document;
+    let log = page.log();
+    assert!(
+        log.contains(&"constructed default allowed".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"fetched cors cors https://different.example/final true application/octet-stream true true".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"fetch bytes 0,255,128,65 0,255,128,65".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"xhr bytes 0,255,128,65".to_owned()),
+        "{log:?}"
     );
 }
 

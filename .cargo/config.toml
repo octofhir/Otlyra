@@ -6,7 +6,7 @@
 # stable identity back on and then runs the binary; see it and `just sign` for
 # the rest.
 #
-# A runner applies to everything cargo runs, tests included; the script signs
-# only the browser and hands the rest straight through.
+# A runner applies to everything cargo runs, tests included. The script signs
+# only the browser and applies the content owner's stack size to test threads.
 [target.'cfg(target_os = "macos")']
 runner = "tools/sign-and-run.sh"

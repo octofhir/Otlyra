@@ -56,6 +56,9 @@ struct PageSlot {
     viewport_zoom: Option<f32>,
     /// The document, absent for a blank tab, a browser page, or a load that failed.
     page: Option<PageScene>,
+    /// Whether this committed document can expose the IndexedDB store to
+    /// itself and to eligible same-origin descendants.
+    indexed_db_allowed: bool,
     /// The page's script world, kept for as long as the page is on screen.
     ///
     /// A page does not stop when its last byte is parsed: its timers come due,
@@ -186,8 +189,12 @@ pub(super) struct PageWorld {
     /// Each open tab's document, by the tab's name.
     slots: HashMap<TabId, PageSlot>,
     environment: Environment,
-    /// Background pictures asked for, so none is asked for twice.
-    background_requests: HashMap<String, TabId>,
+    /// Only a live native compositor can confirm an early scene.
+    early_render_allowed: bool,
+    early_render_timeout: std::time::Duration,
+    /// Backgrounds already considered by each live document. Cleared when
+    /// its slot changes documents, not when another tab happens to load.
+    background_requests: HashMap<TabId, HashSet<String>>,
     /// How many navigations in a row page script has asked for.
     ///
     /// A redirector page sends the reader on, and the page it sends them to may
@@ -222,6 +229,9 @@ pub(super) struct PageWorld {
     cookie_jar: Option<otlyra_net::SharedJar>,
     /// What `localStorage` keeps, for every origin, shared by every tab.
     local_storage: std::sync::Arc<otlyra_script::storage::StorageArea>,
+    /// All documents in this browser session share this store, keyed by
+    /// their creation origin. No profile path or writer is involved.
+    indexed_db: std::sync::Arc<otlyra_script::indexeddb_store::IndexedDbStore>,
     /// When `localStorage` was last written back.
     storage_flushed: Option<std::time::Instant>,
     /// Where pages keep the compiled form of their fetched scripts, once the
@@ -253,11 +263,14 @@ impl PageWorld {
             frames: HashMap::new(),
             page_fetches: HashMap::new(),
             generations: 0,
+            early_render_allowed: false,
+            early_render_timeout: load::FIRST_RENDER_TIMEOUT,
             picture_window: None,
             requested_faces: Vec::new(),
             font_fetches: HashMap::new(),
             cookie_jar: None,
             local_storage: std::sync::Arc::default(),
+            indexed_db: std::sync::Arc::default(),
             storage_flushed: None,
             code_cache: None,
             started: std::time::Instant::now(),
@@ -304,6 +317,7 @@ impl PageWorld {
             // Hide the old page before exposing the new one. This runs between
             // turns on content's owner, including when input is batched.
             if let Some(tab) = previous {
+                self.abandon_first_render(tab);
                 for shown in std::iter::once(tab).chain(self.frames_in(tab)) {
                     self.set_hidden(shown, true);
                 }
@@ -403,6 +417,26 @@ impl PageWorld {
         self.cookie_jar = Some(jar);
     }
 
+    /// Show which sites have Web Storage without reading keys or values.
+    pub(super) fn storage_sites(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::cookies::SiteStorage> {
+        let mut sites = std::collections::BTreeMap::<_, crate::cookies::SiteStorage>::new();
+        for origin in self.local_storage.origins() {
+            if let Some(site) = crate::cookies::storage_site(&origin) {
+                sites.entry(site).or_default().local = true;
+            }
+        }
+        for slot in self.slots.values() {
+            for origin in slot.session_storage.origins() {
+                if let Some(site) = crate::cookies::storage_site(&origin) {
+                    sites.entry(site).or_default().session = true;
+                }
+            }
+        }
+        sites
+    }
+
     /// Forget what the origins `wanted` says yes to keep in `localStorage` and
     /// in every tab's `sessionStorage`: clearing a site's data.
     pub(super) fn forget_storage(&self, wanted: impl Fn(&str) -> bool) {
@@ -410,6 +444,8 @@ impl PageWorld {
         for slot in self.slots.values() {
             slot.session_storage.forget(&wanted);
         }
+        // A user clearing data should not have to wait for the periodic save.
+        self.local_storage.flush();
     }
 
     /// Keep `localStorage` in the profile from now on: what the last run left,
@@ -419,6 +455,9 @@ impl PageWorld {
         self.local_storage = std::sync::Arc::new(otlyra_script::storage::StorageArea::persisted(
             directory.join("local-storage.tsv"),
         ));
+        // Opening a different kind of profile must not inherit any storage
+        // from the memory-only browser that was constructed first.
+        self.indexed_db = std::sync::Arc::default();
     }
 
     /// Keep the compiled form of every page's fetched scripts in `cache`.
@@ -451,7 +490,7 @@ impl PageWorld {
 
     /// What `localStorage` keeps, for tests that look.
     #[cfg(test)]
-    pub(super) fn local_storage(&self) -> &otlyra_script::storage::StorageArea {
+    pub(super) fn local_storage(&self) -> &std::sync::Arc<otlyra_script::storage::StorageArea> {
         &self.local_storage
     }
 
@@ -462,6 +501,7 @@ impl PageWorld {
         self.generations += 1;
         let slot = self.slots.entry(tab).or_default();
         slot.page = page;
+        slot.indexed_db_allowed = false;
         slot.scripts = None;
         slot.pending = None;
         slot.swept_at_build = None;
@@ -515,6 +555,10 @@ impl PageWorld {
     /// still be waiting for.
     fn cancel_fetches(&mut self, tab: TabId) {
         self.cancel_load(tab);
+        self.cancel_document_fetches(tab);
+    }
+
+    fn cancel_document_fetches(&mut self, tab: TabId) {
         let mut ids = Vec::new();
         self.picture_fetches.retain(|id, fetch| {
             let keep = !fetch.of(tab);
@@ -532,6 +576,14 @@ impl PageWorld {
         });
         self.page_fetches.retain(|id, fetch| {
             let keep = !fetch.of(tab);
+            if !keep {
+                ids.push(*id);
+            }
+            keep
+        });
+        self.background_requests.remove(&tab);
+        self.background_fetches.retain(|id, (owner, _)| {
+            let keep = *owner != tab;
             if !keep {
                 ids.push(*id);
             }
@@ -568,9 +620,13 @@ impl PageWorld {
     pub(super) fn readiness(&self, tab: TabId) -> super::Readiness {
         match self.slots.get(&tab).and_then(|slot| slot.pending.as_ref()) {
             None => super::Readiness::Complete,
-            Some(pending) if pending.document_arrived => super::Readiness::Interactive,
+            Some(pending) if pending.interactive() => super::Readiness::Interactive,
             Some(_) => super::Readiness::Started,
         }
+    }
+
+    pub(super) fn page_generation(&self, tab: TabId) -> Option<u64> {
+        self.slots.get(&tab).map(|slot| slot.generation)
     }
 
     /// Whether `tab`'s page has asked for an animation frame.
@@ -610,6 +666,7 @@ impl PageWorld {
         for fetched in self.fetcher.poll() {
             changed |= self.receive(fetched);
         }
+        changed |= self.resume_after_first_render();
         changed |= self.run_due_timers();
         changed |= self.pump_workers();
         self.flush_local_storage();

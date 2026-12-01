@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import http.server
 import importlib.util
@@ -28,6 +29,7 @@ CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
 }
 
 # Reuse the standard-library BiDi transport, as module-smoke.py does.
@@ -44,8 +46,20 @@ class BrowserExit(Exception):
     """The browser exited before the runner asked it to."""
 
 
+class CapabilityGap(Exception):
+    """A probe reproduced a known browser limitation, not a harness failure."""
+
+    def __init__(self, key, detail):
+        super().__init__(detail)
+        self.key = key
+
+
 class DocumentLoading(Exception):
     """Otlyra has not committed a document that can be inspected yet."""
+
+
+class WaitExpired(TimeoutError):
+    """The browser was responsive, but the expected outcome did not arrive."""
 
 
 def expect(label, actual, expected):
@@ -63,8 +77,24 @@ def wait_for(label, read, expected, seconds=TIMEOUT):
         except DocumentLoading:
             actual = "document is still loading"
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"{label}: expected {expected!r}, last result {actual!r}")
+            raise WaitExpired(f"{label}: expected {expected!r}, last result {actual!r}")
         time.sleep(0.05)
+
+
+class FixtureServer(http.server.ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__((LOOPBACK, 0), FixtureHandler)
+        self.origin = f"http://{LOOPBACK}:{self.server_port}"
+        self.paths = set()
+        self.lock = threading.Lock()
+
+    def remember(self, path):
+        with self.lock:
+            self.paths.add(path)
+
+    def saw(self, path):
+        with self.lock:
+            return path in self.paths
 
 
 class FixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -77,27 +107,49 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
         if parsed.scheme or parsed.netloc or not re.fullmatch(r"[a-z][a-z0-9.-]*", name):
             self.send_error(404)
             return
+        if name == "account.html":
+            # The signed-in page is chosen server-side from the real Cookie header.
+            cookies = {part.strip() for part in self.headers.get("Cookie", "").split(";")}
+            name = "signed-in.html" if "journey_session=otlyra" in cookies else "signed-out.html"
         file = FIXTURES / name
         content_type = CONTENT_TYPES.get(file.suffix)
         if content_type is None or file.is_symlink() or not file.is_file():
             self.send_error(404)
             return
         body = file.read_bytes()
+        self.server.remember(self.path)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if name == "journey-note.txt":
+            self.send_header("Content-Disposition", 'attachment; filename="journey-note.txt"')
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/session":
+            self.send_error(404)
+            return
+        length = self.headers.get("Content-Length", "")
+        if length != str(len(b"name=otlyra")) or self.rfile.read(int(length)) != b"name=otlyra":
+            self.send_error(400)
+            return
+        self.send_response(303)
+        self.send_header("Location", "/account.html")
+        self.send_header("Set-Cookie", "journey_session=otlyra; Path=/; HttpOnly; SameSite=Lax")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
 
 @contextlib.contextmanager
 def serve_fixtures():
-    with http.server.ThreadingHTTPServer((LOOPBACK, 0), FixtureHandler) as server:
+    with FixtureServer() as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://{LOOPBACK}:{server.server_port}"
+            yield server
         finally:
             server.shutdown()
             thread.join()
@@ -108,6 +160,19 @@ def local_bidi_url(line):
     if match is None or int(match[1]) > 65535:
         raise RuntimeError(f"expected a loopback BiDi endpoint, got {line!r}")
     return line
+
+
+def fixture_url(origin, path):
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", origin)
+    if match is None or int(match[1]) > 65535:
+        raise ValueError("fixture origin must be a numeric loopback HTTP address")
+    parsed = urllib.parse.urlsplit(path)
+    if (
+        not parsed.path or parsed.path.startswith("/") or parsed.scheme or parsed.netloc
+        or parsed.fragment or "\\" in path or any(ord(char) <= 32 or ord(char) == 127 for char in path)
+    ):
+        raise ValueError("fixture URL must be a relative path on the local server")
+    return f"{origin}/{path}"
 
 
 def read_bidi_url(output):
@@ -128,17 +193,22 @@ def read_bidi_url(output):
     raise RuntimeError("browser announced an oversized BiDi endpoint")
 
 
-def browser_env(profile):
+def browser_env(profile, downloads):
     proxies = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
     env = {key: value for key, value in os.environ.items() if key.lower() not in proxies}
-    env.update(OTLYRA_CONFIG_DIR=profile, OTLYRA_NO_KEYCHAIN="1", OTLYRA_LOG="error")
+    env.update(
+        OTLYRA_CONFIG_DIR=str(profile), OTLYRA_DOWNLOAD_DIR=str(downloads),
+        OTLYRA_NO_KEYCHAIN="1", OTLYRA_LOG="error",
+    )
     return env
 
 
 class Browser:
-    def __init__(self, client, origin):
+    def __init__(self, client, fixtures, downloads):
         self.client = client
-        self.origin = origin
+        self.fixtures = fixtures
+        self.origin = fixtures.origin
+        self.downloads = downloads
         context, = self.contexts()
         self.context = context["context"]
 
@@ -148,11 +218,13 @@ class Browser:
     def contexts(self):
         return self.call("browsingContext.getTree")["contexts"]
 
+    def current_url(self):
+        return next(tab["url"] for tab in self.contexts() if tab["context"] == self.context)
+
     def navigate(self, path, context=None):
-        # All paths are relative to the fixture server, never user-provided URLs.
         return self.call(
             "browsingContext.navigate", context=context or self.context,
-            url=f"{self.origin}/{path}", wait="complete",
+            url=fixture_url(self.origin, path), wait="complete",
         )
 
     def value(self, expression, context=None):
@@ -204,6 +276,15 @@ class Browser:
             actions=[{"type": "key", "id": "keyboard", "actions": actions}],
         )
 
+    def scroll_down(self, pixels):
+        self.call(
+            "input.performActions", context=self.context,
+            actions=[{
+                "type": "wheel", "id": "wheel",
+                "actions": [{"type": "scroll", "x": 180, "y": 240, "deltaX": 0, "deltaY": pixels}],
+            }],
+        )
+
 
 def navigation_and_back(browser):
     browser.navigate("index.html")
@@ -212,6 +293,28 @@ def navigation_and_back(browser):
     wait_for("article content", lambda: browser.text("h1"), "A short article")
     browser.call("browsingContext.traverseHistory", context=browser.context, delta=-1)
     expect("index after going back", browser.text("h1"), "Reading list")
+
+
+def sign_in(browser):
+    browser.navigate("sign-in.html")
+    browser.click("#account-name")
+    browser.type_text("otlyra")
+    browser.click("#sign-in")
+    wait_for("server accepted the sign-in", lambda: browser.text("h1"), "Signed in as otlyra")
+    browser.navigate("article.html")
+    reopened = browser.call("browsingContext.create", type="tab")["context"]
+    browser.navigate("account.html", reopened)
+    expect("the reopened site sees the session cookie", browser.text("h1", reopened), "Signed in as otlyra")
+
+
+def signed_out(browser):
+    browser.navigate("account.html")
+    expect("a new disposable session does not share the sign-in", browser.text("h1"), "Signed out")
+
+
+def sign_in_and_reopen(launch):
+    launch(sign_in)
+    launch(signed_out)
 
 
 def form_validation(browser):
@@ -225,9 +328,52 @@ def form_validation(browser):
     wait_for("submitted name", lambda: browser.text("#confirmation"), "Saved: otlyra")
 
 
+def embedded_frame_keyboard(browser):
+    browser.navigate("embedded-frame.html")
+    wait_for("child document is running", lambda: browser.fixtures.saw("/frame-event.json?ready=1"), True)
+    browser.click("#embedded-form")
+    browser.type_text("frame")
+    try:
+        wait_for(
+            "child input received the typed text",
+            lambda: browser.fixtures.saw("/frame-event.json?input=frame"), True, seconds=2,
+        )
+    except WaitExpired as error:
+        if all(not tab["children"] for tab in browser.contexts()):
+            raise CapabilityGap(
+                "iframe-input-unrouted",
+                "the child loaded, but no frame context or keyboard input was observed",
+            ) from error
+        raise WorkflowFailure(str(error)) from error
+
+
 def modules_and_fetch(browser):
     browser.navigate("modules.html")
     wait_for("imported module rendered fetched data", lambda: browser.text("#result"), "2 notes: pear, plum")
+
+
+def long_page(browser):
+    browser.navigate("long-page.html")
+    expect("long page starts at the top", browser.value("scrollY"), 0)
+    browser.scroll_down(740)
+    wait_for("wheel moved the page", lambda: browser.value("scrollY > 500"), True)
+    position = browser.value("scrollY")
+    browser.navigate("article.html")
+    browser.call("browsingContext.traverseHistory", context=browser.context, delta=-1)
+    expect("Back returned to the long page", browser.text("h1"), "A long reading list")
+    wait_for("Back restored the scroll position", lambda: browser.value("scrollY"), position)
+
+
+def file_download(browser):
+    browser.call(
+        "browser.setDownloadBehavior",
+        downloadBehavior={"type": "allowed", "destinationFolder": str(browser.downloads)},
+    )
+    browser.navigate("download.html")
+    browser.click("#download")
+    output = browser.downloads / "journey-note.txt"
+    wait_for("the file was saved", output.is_file, True)
+    expect("saved attachment bytes", output.read_bytes(), (FIXTURES / output.name).read_bytes())
 
 
 def many_tabs(browser):
@@ -254,26 +400,60 @@ def many_tabs(browser):
     )
 
 
+def windowed_headless_parity(launch):
+    def probe(browser, window):
+        modules_and_fetch(browser)
+        if window:
+            screenshot = browser.call("otlyra:captureWindow")
+            expect("windowed session produced a composited frame", screenshot["frames"] > 0, True)
+            expect("windowed session returned a PNG", screenshot["data"].startswith("iVBORw0KGgo"), True)
+        return browser.text("h1"), browser.text("#result"), browser.current_url()
+
+    headless = launch(functools.partial(probe, window=False))
+    windowed = launch(functools.partial(probe, window=True), window=True)
+    expect("page results in headless and offscreen windowed sessions", windowed, headless)
+
+
+def one_session(workflow):
+    return lambda launch: launch(workflow)
+
+
 WORKFLOWS = {
-    "navigation-and-back": navigation_and_back,
-    "sign-in-and-reopen": None,
-    "form-validation": form_validation,
-    "embedded-frame-keyboard": None,
-    "modules-and-fetch": modules_and_fetch,
-    "long-page": None,
-    "file-download": None,
-    "20-tabs": many_tabs,
+    "navigation-and-back": one_session(navigation_and_back),
+    "sign-in-and-reopen": sign_in_and_reopen,
+    "form-validation": one_session(form_validation),
+    "embedded-frame-keyboard": one_session(embedded_frame_keyboard),
+    "modules-and-fetch": one_session(modules_and_fetch),
+    "long-page": one_session(long_page),
+    "file-download": one_session(file_download),
+    "20-tabs": one_session(many_tabs),
     "crash-recovery": None,
-    "windowed-headless-parity": None,
+    "windowed-headless-parity": windowed_headless_parity,
 }
 
 
-def drive(binary, origin, workflow):
-    with tempfile.TemporaryDirectory(prefix="otlyra-journey-") as profile:
+# Only these exact skips are accepted. A passing probe with a stale entry
+# fails --check until the entry is removed; --record always reports the result.
+EXPECTED_GAPS = {
+    "crash-recovery": ("not_implemented", "session-crash-recovery-fixture-missing"),
+}
+UNIMPLEMENTED = {"crash-recovery": "session-crash-recovery-fixture-missing"}
+OFFSCREEN_OPT_IN = "offscreen-window-not-requested"
+
+
+@contextlib.contextmanager
+def browser_session(binary, fixtures, window=False, profile=None):
+    with tempfile.TemporaryDirectory(prefix="otlyra-journey-") as temporary:
+        directory = pathlib.Path(temporary)
+        downloads = directory / "downloads"
+        downloads.mkdir()
+        args = [str(binary), "--no-secrets", "--bidi", "0"]
+        if window:
+            args.append("--window")
         with subprocess.Popen(
-            [str(binary), "--no-secrets", "--bidi", "0"],
+            args,
             stdout=subprocess.PIPE,
-            env=browser_env(profile),
+            env=browser_env(directory / "profile" if profile is None else profile, downloads),
         ) as process:
             client = None
             closing = False
@@ -281,7 +461,7 @@ def drive(binary, origin, workflow):
                 client = bidi.Client(read_bidi_url(process.stdout))
                 client.sock.settimeout(TIMEOUT)
                 client.call("session.new", {"capabilities": {}})
-                workflow(Browser(client, origin))
+                yield Browser(client, fixtures, downloads)
                 closing = True
                 client.call("browser.close", {})
                 if process.wait(timeout=TIMEOUT) != 0:
@@ -299,36 +479,141 @@ def drive(binary, origin, workflow):
                     process.wait()
 
 
-def collect(workflows, execute):
+def drive(binary, fixtures, workflow, window=False, profile=None):
+    with browser_session(binary, fixtures, window, profile) as browser:
+        try:
+            return workflow(browser)
+        except CapabilityGap as error:
+            # A completed capability probe still gets a normal browser shutdown.
+            gap = error
+    raise gap
+
+
+def runner_isolation(launch, origin):
+    with tempfile.TemporaryDirectory(prefix="otlyra-journey-isolation-") as directory:
+        profile = pathlib.Path(directory) / "mock-regular-profile"
+        profile.mkdir()
+        (profile / "preferences.toml").write_text(
+            f'on_start = "home"\nhome = "{fixture_url(origin, "article.html")}"\n', encoding="utf-8",
+        )
+        (profile / "local-storage.tsv").write_text(
+            f"{origin}\tjourney-isolation\tregular-profile-marker\n", encoding="utf-8",
+        )
+
+        def snapshot():
+            entries = {}
+            for path in profile.rglob("*"):
+                kind = "symlink" if path.is_symlink() else "file" if path.is_file() else "other"
+                entries[path.relative_to(profile)] = (kind, path.read_bytes() if kind == "file" else None)
+            return entries
+
+        before = snapshot()
+
+        def trace(browser, write):
+            expect("startup network trace", browser.call("otlyra:network")["requests"], [])
+            try:
+                # Exercise the guard without letting a failure send a browser command.
+                fixture_url(origin, "https://outside.invalid/")
+            except ValueError:
+                pass
+            else:
+                raise WorkflowFailure("fixture navigation accepted an external URL")
+            browser.navigate("index.html")
+            expect("a local fixture was loaded", browser.text("h1"), "Reading list")
+            expect("storage in a fresh session", browser.value("localStorage.getItem('journey-isolation')"), None)
+            if write:
+                browser.value("localStorage.setItem('journey-isolation', 'disposable-marker')")
+                expect(
+                    "storage within the disposable session",
+                    browser.value("localStorage.getItem('journey-isolation')"), "disposable-marker",
+                )
+            routes = [(request["method"], request["url"]) for request in browser.call("otlyra:network")["requests"]]
+            expect("browser network trace", routes, [("GET", fixture_url(origin, "index.html"))])
+            return ["GET /index.html"]
+
+        first = launch(functools.partial(trace, write=True), profile=profile)
+        expect("seeded profile after the first session", snapshot(), before)
+        second = launch(functools.partial(trace, write=False), profile=profile)
+        expect("seeded profile after the second session", snapshot(), before)
+        return {
+            "startup_requests_per_session": [0, 0],
+            "fixture_trace_per_session": [first, second],
+            "seeded_profile_unchanged": True,
+            "storage_not_shared": True,
+            "external_url_rejected_by_runner": True,
+        }
+
+
+def collect(workflows, execute, enable_windowed=False):
     results = []
     for name, workflow in workflows.items():
         start = time.monotonic()
         detail = None
+        gap_key = None
+        observations = None
         if workflow is None:
-            status = "not_implemented"
+            status, gap_key = "not_implemented", UNIMPLEMENTED.get(name)
+        elif workflow is windowed_headless_parity and not enable_windowed:
+            status, detail = "opt_in_required", "rerun with --windowed-parity"
+            gap_key = OFFSCREEN_OPT_IN
         else:
             try:
-                execute(workflow)
+                observations = execute(workflow)
                 status = "pass"
             except WorkflowFailure as error:
                 status, detail = "workflow_failure", str(error)
+            except CapabilityGap as error:
+                status, detail = "capability_gap", str(error)
+                gap_key = error.key
             except (TimeoutError, subprocess.TimeoutExpired) as error:
                 status, detail = "timeout", str(error)
             except BrowserExit as error:
                 status, detail = "browser_exit", str(error)
             except (DocumentLoading, RuntimeError, ValueError, OSError, LookupError, TypeError) as error:
                 status, detail = "harness_error", str(error)
-        results.append({
+        entry = {
             "name": name, "status": status, "detail": detail,
             "elapsed_ms": round((time.monotonic() - start) * 1000),
-        })
+        }
+        if gap_key is not None:
+            entry["gap_key"] = gap_key
+        if observations is not None:
+            entry["observations"] = observations
+        results.append(entry)
     return results
 
 
-def exit_status(results, record):
-    attempted = [entry["status"] for entry in results if entry["status"] != "not_implemented"]
-    allowed = {"pass", "workflow_failure"} if record else {"pass"}
-    return int(not attempted or any(status not in allowed for status in attempted))
+def check_problems(results, windowed_requested=False):
+    problems = []
+    passed = 0
+    for row in results:
+        name, status = row["name"], row["status"]
+        key = row.get("gap_key")
+        expected = EXPECTED_GAPS.get(name)
+        if status == "pass":
+            passed += 1
+            if expected is not None:
+                problems.append(f"{name}: passed; remove stale expected gap {expected[1]!r}")
+        elif status == "opt_in_required":
+            if name != "windowed-headless-parity" or key != OFFSCREEN_OPT_IN or windowed_requested:
+                problems.append(f"{name}: unexpected opt-in skip {key!r}")
+        elif status in {"not_implemented", "capability_gap"}:
+            if key is None or expected != (status, key):
+                problems.append(f"{name}: unexpected gap ({status}, {key!r}); expected {expected!r}")
+        else:
+            problems.append(f"{name}: {status}")
+    if not passed:
+        problems.append("no selected journey passed")
+    return problems
+
+
+def exit_status(results, record, windowed_requested=False):
+    if not record:
+        return int(bool(check_problems(results, windowed_requested)))
+    statuses = {row["status"] for row in results}
+    if statuses & {"timeout", "browser_exit", "harness_error"}:
+        return 1
+    return int(not (statuses & {"pass", "workflow_failure", "capability_gap"}))
 
 
 def binary_hash(binary):
@@ -344,25 +629,42 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, type=pathlib.Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--record", action="store_true", help="record observed outcomes, including mismatches")
-    mode.add_argument("--check", action="store_true", help="require every implemented workflow to pass")
+    mode.add_argument("--check", action="store_true", help="require all selected supported workflows to pass")
+    parser.add_argument("--journey", choices=WORKFLOWS, action="append", help="run only the named journey (repeatable)")
+    parser.add_argument("--windowed-parity", action="store_true", help="opt in to the offscreen --window comparison")
+    parser.add_argument("--isolation-only", action="store_true", help="trace profile and fixture access in two fresh sessions")
     parser.add_argument("--output", type=pathlib.Path, help=f"write JSON; --record defaults to {DEFAULT_REPORT}")
     args = parser.parse_args(argv)
     binary = args.binary.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"not an executable file: {binary}")
+    if args.isolation_only and (args.journey or args.windowed_parity):
+        parser.error("--isolation-only cannot be combined with --journey or --windowed-parity")
 
-    output = args.output or (DEFAULT_REPORT if args.record else None)
+    default_report = DEFAULT_REPORT.with_name("browser-isolation-record.json") if args.isolation_only else DEFAULT_REPORT
+    output = args.output or (default_report if args.record else None)
     try:
-        with serve_fixtures() as origin:
-            results = collect(WORKFLOWS, lambda workflow: drive(binary, origin, workflow))
+        with serve_fixtures() as fixtures:
+            launch = functools.partial(drive, binary, fixtures)
+            selected = {
+                name: workflow for name, workflow in WORKFLOWS.items()
+                if args.journey is None or name in args.journey
+            }
+            if args.isolation_only:
+                selected = {"runner-isolation": functools.partial(runner_isolation, origin=fixtures.origin)}
+            results = collect(selected, lambda workflow: workflow(launch), args.windowed_parity)
         for result in results:
             detail = f": {result['detail']}" if result["detail"] else ""
-            print(f"{result['status']:>16}  {result['name']}{detail}")
+            gap = f" [{result['gap_key']}]" if "gap_key" in result else ""
+            print(f"{result['status']:>16}  {result['name']}{gap}{detail}")
+        if args.check:
+            for problem in check_problems(results, args.windowed_parity):
+                print(f"check: {problem}", file=sys.stderr)
         if output is not None:
             report = {
                 "schema_version": 1,
                 "mode": "record" if args.record else "check",
-                "browser_mode": "headless-bidi",
+                "browser_mode": "headless-and-offscreen-window-bidi" if args.windowed_parity else "headless-bidi",
                 "binary": str(binary),
                 "binary_sha256": binary_hash(binary),
                 "system": platform.system(),
@@ -376,7 +678,7 @@ def main(argv=None):
     except OSError as error:
         print(f"browser-journeys: {error}", file=sys.stderr)
         return 2
-    return exit_status(results, args.record)
+    return exit_status(results, args.record, args.windowed_parity)
 
 
 if __name__ == "__main__":

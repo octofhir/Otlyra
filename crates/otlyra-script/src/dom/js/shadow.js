@@ -104,15 +104,26 @@ class CSSRule {
     throw new TypeError('Illegal constructor');
   }
 }
+const kRuleSelector = Symbol('rule selector');
+class CSSStyleRule extends CSSRule {
+  get selectorText() {
+    if (!Object.prototype.hasOwnProperty.call(this, kRuleSelector)) {
+      throw new TypeError('Illegal invocation');
+    }
+    return this[kRuleSelector];
+  }
+}
 const makeRule = (cssText, sheet) => {
-  const rule = Object.create(CSSRule.prototype);
-  const brace = cssText.indexOf('{');
+  const header = cssText.replace(/^(?:\s+|\/\*[^]*?\*\/)*/, '');
+  const brace = header.indexOf('{');
+  const isStyleRule = brace > 0 && !header.startsWith('@');
+  const rule = Object.create(isStyleRule ? CSSStyleRule.prototype : CSSRule.prototype);
   Object.defineProperties(rule, {
     cssText: { value: cssText, enumerable: true },
-    selectorText: { value: brace > 0 && !cssText.startsWith('@') ? cssText.slice(0, brace).trim() : undefined, enumerable: true },
     parentStyleSheet: { value: sheet },
-    type: { value: cssText.startsWith('@media') ? 4 : cssText.startsWith('@') ? 0 : 1 },
+    type: { value: isStyleRule ? 1 : /^@media(?:\s|\()/i.test(header) ? 4 : 0 },
   });
+  if (isStyleRule) Object.defineProperty(rule, kRuleSelector, { value: header.slice(0, brace).trim() });
   return rule;
 };
 // What changed a sheet has to reach: the roots that adopt it now, and its
@@ -196,6 +207,7 @@ class CSSStyleSheet {
 }
 defineGlobal('CSSStyleSheet', CSSStyleSheet);
 defineGlobal('CSSRule', CSSRule);
+defineGlobal('CSSStyleRule', CSSStyleRule);
 defineGlobal('StyleSheet', CSSStyleSheet);
 
 // A `<style>` element's sheet (CSSOM §6.1 "create a CSS style sheet"),

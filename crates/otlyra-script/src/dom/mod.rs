@@ -94,6 +94,8 @@ pub struct PageState {
     frames_owed: bool,
     /// Whether the parser has finished, which is what `readyState` reports.
     ready: bool,
+    /// The window's load event is due; DOMContentLoaded is earlier.
+    complete: bool,
     /// Whether this document's tab or native window is hidden.
     hidden: bool,
     /// CSS viewport and device scale supplied by the embedder.
@@ -154,6 +156,9 @@ pub struct PageState {
     /// Storage that is this document's alone: for a document the browser
     /// gave none, and for one with no origin to share it under.
     own_storage: [std::sync::Arc<crate::storage::StorageArea>; 2],
+    /// The IndexedDB storage key is set at document creation, never by
+    /// script or from a later history URL.
+    pub(crate) indexed_db: Option<IndexedDbAccess>,
     /// Whether the page has defined a custom element, so that elements the
     /// parser made since script last ran are looked at before it runs again.
     custom_elements: bool,
@@ -166,6 +171,12 @@ pub struct PageState {
     next_request: u64,
     /// Answers the browser delivered that script has not taken yet.
     page_responses: std::collections::HashMap<u64, Result<otlyra_html::PageResponse, String>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedDbAccess {
+    pub(crate) origin: String,
+    pub(crate) store: std::sync::Arc<crate::indexeddb_store::IndexedDbStore>,
 }
 
 /// The browser's cookie jar, as `document.cookie` reaches it.
@@ -234,9 +245,17 @@ impl PageState {
     /// The state of a page at `document_url`, before any of its script has run.
     #[must_use]
     pub fn new(document_url: String) -> Self {
+        let indexed_db = url::Url::parse(&document_url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|url| IndexedDbAccess {
+                origin: url.origin().ascii_serialization(),
+                store: std::sync::Arc::default(),
+            });
         Self {
             document_url,
             clock: Some(crate::clock::PageClock::new()),
+            indexed_db,
             ..Self::default()
         }
     }
@@ -688,8 +707,20 @@ pub(crate) fn note_frame_request() {
     with_state_mut(|state| state.frames_owed = true);
 }
 
-pub(crate) fn is_ready() -> bool {
-    with_state(|state| state.ready)
+pub(crate) fn page_ready_state() -> &'static str {
+    with_state(|state| {
+        if state.complete {
+            "complete"
+        } else if state.ready {
+            "interactive"
+        } else {
+            "loading"
+        }
+    })
+}
+
+pub(crate) fn note_document_complete() {
+    with_state_mut(|state| state.complete = true);
 }
 
 pub(crate) fn is_hidden() -> bool {

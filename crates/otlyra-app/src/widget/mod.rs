@@ -1000,6 +1000,7 @@ pub struct Label {
     size: f32,
     color: Color,
     rect: Rect,
+    described: bool,
 }
 
 impl Label {
@@ -1010,6 +1011,7 @@ impl Label {
             size,
             color,
             rect: Rect::ZERO,
+            described: false,
         }
     }
 
@@ -1017,9 +1019,28 @@ impl Label {
     pub fn set_content(&mut self, content: impl Into<String>) {
         self.content = content.into();
     }
+
+    /// Also expose this text as a standalone accessibility label.
+    pub fn described(mut self) -> Self {
+        self.described = true;
+        self
+    }
 }
 
 impl<A> Widget<A> for Label {
+    fn describe(&self, out: &mut Vec<Described>) {
+        if self.described && !self.content.is_empty() {
+            out.push(Described {
+                rect: self.rect,
+                role: Role::Label,
+                label: self.content.clone(),
+                value: None,
+                focus: None,
+                enabled: true,
+            });
+        }
+    }
+
     fn label_text(&self) -> Option<String> {
         (!self.content.is_empty()).then(|| self.content.clone())
     }

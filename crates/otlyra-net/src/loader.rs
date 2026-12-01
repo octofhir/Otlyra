@@ -530,10 +530,10 @@ impl Loader {
             return Ok(LoadedResource {
                 final_url: request.url.to_string(),
                 status: 200,
-                content_type: Some(kind),
+                content_type: Some(kind.clone()),
                 nosniff: false,
                 request_headers: Vec::new(),
-                response_headers: Vec::new(),
+                response_headers: vec![("content-type".to_owned(), kind)],
                 body,
                 // A `data:` URL was never fetched and is never cached: the bytes
                 // were in the address. Reported as network because that is the

@@ -684,52 +684,90 @@ for (const Interface of FORM_CONTROLS) {
   });
 }
 
-// Constraint validation (HTML §4.10.20), as a form that is always valid:
-// nothing is checked yet, so nothing is refused.
-const VALIDITY = {
-  valueMissing: false,
-  typeMismatch: false,
-  patternMismatch: false,
-  tooLong: false,
-  tooShort: false,
-  rangeUnderflow: false,
-  rangeOverflow: false,
-  stepMismatch: false,
-  badInput: false,
-  customError: false,
-  valid: true,
-};
+// Constraint validation (HTML §4.10.20) shares the state the native controls,
+// form submission and CSS use, rather than recalculating it from attributes.
+const nativeControlValidity = take(Element.prototype, '__otlyraControlValidity');
+const nativeWillValidate = take(Element.prototype, '__otlyraWillValidate');
+const nativeValidationMessage = take(Element.prototype, '__otlyraValidationMessage');
+const nativeSetCustomValidity = take(Element.prototype, '__otlyraSetCustomValidity');
+const nativeInvalidControls = take(Element.prototype, '__otlyraInvalidControls');
+const nativeReportInvalid = take(Element.prototype, '__otlyraReportInvalid');
+const dispatchValidityEvent = Node.prototype.dispatchEvent;
+const focusInvalidControl = HTMLElement.prototype.focus;
+
+const VALIDITY_FLAGS = [
+  'valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
+  'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError', 'valid',
+];
 // The flags as the interface's own accessors, which is where a page that
 // keeps the platform's getters (`Object.getOwnPropertyDescriptor(
 // ValidityState.prototype, 'valid').get`) looks for them.
 const kValidity = Symbol('validity');
+const validityOwner = new WeakMap();
+const controlValidity = new WeakMap();
 class ValidityState {
-  constructor(key, flags) {
+  constructor(key, control) {
     if (key !== kValidity) throw new TypeError('Illegal constructor');
-    this[kValidity] = { ...flags };
+    validityOwner.set(this, control);
   }
 }
-for (const name of Object.keys(VALIDITY)) {
-  accessor(ValidityState.prototype, name, { [name]() { return this[kValidity][name]; } }[name]);
+const validityGetter = (name) => ({
+  [name]() {
+    const control = validityOwner.get(this);
+    if (!control) throw new TypeError('Illegal invocation');
+    return nativeControlValidity.call(control)[name];
+  },
+})[name];
+for (const name of VALIDITY_FLAGS) {
+  accessor(ValidityState.prototype, name, validityGetter(name));
 }
 defineGlobal('ValidityState', ValidityState);
+
+function checkControls(invalid, report) {
+  let first = null;
+  for (const control of invalid) {
+    const event = new Event('invalid', { cancelable: true });
+    try {
+      Object.defineProperty(event, 'isTrusted', { value: true, enumerable: true });
+    } catch {}
+    const allowed = dispatchValidityEvent.call(control, event);
+    if (report && allowed && control.isConnected) {
+      nativeReportInvalid.call(control);
+      if (!first) first = control;
+    }
+  }
+  if (first) focusInvalidControl.call(first);
+  return invalid.length === 0;
+}
+
+function checkControl(control, report) {
+  const invalid = nativeWillValidate.call(control) && !nativeControlValidity.call(control).valid;
+  return checkControls(invalid ? [control] : [], report);
+}
+
 for (const Interface of [HTMLButtonElement, HTMLFieldSetElement, HTMLInputElement, HTMLObjectElement, HTMLOutputElement, HTMLSelectElement, HTMLTextAreaElement]) {
   accessor(Interface.prototype, 'validity', function () {
-    return new ValidityState(kValidity, VALIDITY);
+    if (!controlValidity.has(this)) {
+      controlValidity.set(this, new ValidityState(kValidity, this));
+    }
+    return controlValidity.get(this);
   });
   accessor(Interface.prototype, 'validationMessage', function () {
-    return '';
+    return nativeValidationMessage.call(this);
   });
   accessor(Interface.prototype, 'willValidate', function () {
-    return !this.hasAttribute('disabled');
+    return nativeWillValidate.call(this);
   });
   method(Interface.prototype, 'checkValidity', function checkValidity() {
-    return true;
+    return checkControl(this, false);
   });
   method(Interface.prototype, 'reportValidity', function reportValidity() {
-    return true;
+    return checkControl(this, true);
   });
-  method(Interface.prototype, 'setCustomValidity', function setCustomValidity() {});
+  method(Interface.prototype, 'setCustomValidity', function setCustomValidity(message) {
+    if (arguments.length === 0) throw new TypeError('setCustomValidity requires a message');
+    nativeSetCustomValidity.call(this, String(message));
+  });
   accessor(Interface.prototype, 'labels', function () {
     const labels = [...(this.ownerDocument || document).querySelectorAll('label')].filter(
       (label) => label.control === this,
@@ -775,19 +813,36 @@ accessor(HTMLFormElement.prototype, 'length', function () {
   return this.elements.length;
 });
 // `requestSubmit()` is a submission the page can cancel, unlike `submit()`.
+const requestingSubmit = new WeakSet();
 method(HTMLFormElement.prototype, 'requestSubmit', function requestSubmit(submitter) {
-  const Submit = typeof SubmitEvent === 'function' ? SubmitEvent : Event;
-  const proceed = this.dispatchEvent(
-    new Submit('submit', { bubbles: true, cancelable: true, submitter: submitter || null }),
-  );
-  if (proceed) this.submit();
+  if (submitter !== undefined) {
+    const isSubmitter = (submitter instanceof HTMLButtonElement && submitter.type === 'submit')
+      || (submitter instanceof HTMLInputElement && ['submit', 'image'].includes(submitter.type));
+    if (!isSubmitter) throw new TypeError('requestSubmit expects a submit button');
+    if (formOwner(submitter) !== this) {
+      throw new DOMException('The submit button does not belong to this form.', 'NotFoundError');
+    }
+  }
+  if (requestingSubmit.has(this)) return;
+  requestingSubmit.add(this);
+  try {
+    if (!this.noValidate && !(submitter && submitter.formNoValidate)
+        && !checkControls(nativeInvalidControls.call(this), true)) return;
+    const Submit = typeof SubmitEvent === 'function' ? SubmitEvent : Event;
+    const proceed = dispatchValidityEvent.call(this,
+      new Submit('submit', { bubbles: true, cancelable: true, submitter: submitter || null }),
+    );
+    if (proceed) this.submit();
+  } finally {
+    requestingSubmit.delete(this);
+  }
 });
 method(HTMLFormElement.prototype, 'reset', function reset() {});
 method(HTMLFormElement.prototype, 'checkValidity', function checkValidity() {
-  return true;
+  return checkControls(nativeInvalidControls.call(this), false);
 });
 method(HTMLFormElement.prototype, 'reportValidity', function reportValidity() {
-  return true;
+  return checkControls(nativeInvalidControls.call(this), true);
 });
 
 // HTML §4.10.5's `type` keywords; anything else is a text field.

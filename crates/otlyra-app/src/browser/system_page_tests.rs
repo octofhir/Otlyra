@@ -232,7 +232,7 @@ fn accessibility_focus_never_removes_cookies_and_click_still_does() {
     let (id, _) = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.label() == Some("Remove everything cookie.test is keeping"))
+        .find(|(_, node)| node.label() == Some("Remove cookies and web storage for cookie.test"))
         .unwrap();
     browser.on_event(PlatformEvent::AccessibilityRequest {
         node: *id,
@@ -934,6 +934,128 @@ fn the_page_can_be_rid_of_one_site_or_of_everything() {
     browser.handle_cookies_action(crate::cookies::Action::Clear);
     assert!(browser.cookies.with(|jar| jar.is_empty()));
     assert!(browser.world.local_storage().origins().is_empty());
+}
+
+#[test]
+fn a_reader_can_remove_storage_only_sites_from_the_cookies_page() {
+    super::tests::on_content_stack(|| {
+        struct StorageFixture;
+
+        impl Loader for StorageFixture {
+            fn load(&self, url: &str) -> Result<Loaded, String> {
+                Ok(Loaded {
+                    bytes: br#"<!doctype html><script>
+                        if (location.pathname === '/write') {
+                            if (location.hostname === 'one.test') {
+                                localStorage.setItem('test-private-key', 'local-private-value');
+                            }
+                            sessionStorage.setItem('test-private-key', 'session-private-value');
+                        }
+                        document.documentElement.setAttribute('data-storage', [
+                            localStorage.getItem('test-private-key') ?? 'empty',
+                            sessionStorage.getItem('test-private-key') ?? 'empty',
+                        ].join(':'));
+                    </script>"#
+                        .to_vec(),
+                    content_type: Some("text/html".to_owned()),
+                    charset: Some("utf-8".to_owned()),
+                    final_url: url.to_owned(),
+                    ..Loaded::default()
+                })
+            }
+        }
+
+        fn see_storage(browser: &mut Browser, url: &str, expected: &str) {
+            browser.navigate(url);
+            browser.wait_for_load(std::time::Duration::from_secs(5));
+            let doc = browser.active_page().expect("fixture document").document();
+            let html = doc.first_element_child(doc.root()).unwrap();
+            assert_eq!(doc.attr(html, "data-storage"), Some(expected), "{url}");
+        }
+
+        fn activate(
+            browser: &mut Browser,
+            tree: &otlyra_platform::accesskit::TreeUpdate,
+            label: &str,
+        ) {
+            let (id, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            browser.on_event(PlatformEvent::AccessibilityRequest {
+                node: *id,
+                action: otlyra_platform::AccessibilityAction::Activate,
+            });
+        }
+
+        let mut browser = Browser::new(StorageFixture);
+        browser.navigate("about:cookies");
+        frame(&mut browser, 1000.0, 700.0);
+        assert!(
+            described_labels(&mut browser)
+                .iter()
+                .any(|label| label == "No site is keeping anything here.")
+        );
+        see_storage(
+            &mut browser,
+            "https://one.test/write",
+            "local-private-value:session-private-value",
+        );
+        browser.new_tab();
+        see_storage(
+            &mut browser,
+            "https://two.test/write",
+            "empty:session-private-value",
+        );
+        assert!(browser.cookies.with(|jar| jar.is_empty()));
+
+        browser.navigate("about:cookies");
+        frame(&mut browser, 1000.0, 700.0);
+        let tree = browser.accessibility().expect("cookies page tree");
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(labels.contains(&"Local storage · Session storage"));
+        assert!(labels.contains(&"Session storage"));
+        assert!(
+            labels.iter().all(|label| !label.contains("private")),
+            "storage keys and values must not appear: {labels:?}"
+        );
+        activate(
+            &mut browser,
+            &tree,
+            "Remove cookies and web storage for one.test",
+        );
+        frame(&mut browser, 1000.0, 700.0);
+        let labels = described_labels(&mut browser);
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label == "Remove cookies and web storage for one.test")
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Remove cookies and web storage for two.test")
+        );
+
+        browser.select_tab(0);
+        see_storage(&mut browser, "https://one.test/read", "empty:empty");
+        browser.select_tab(1);
+        see_storage(
+            &mut browser,
+            "https://two.test/read",
+            "empty:session-private-value",
+        );
+        browser.navigate("about:cookies");
+        frame(&mut browser, 1000.0, 700.0);
+        let tree = browser.accessibility().expect("cookies page tree");
+        activate(&mut browser, &tree, "Remove all cookies and web storage");
+        see_storage(&mut browser, "https://two.test/read", "empty:empty");
+    });
 }
 
 /// The switch in the preferences is the switch in the jar. Two places that

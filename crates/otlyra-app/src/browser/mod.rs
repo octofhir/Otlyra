@@ -65,6 +65,8 @@ pub struct Browser {
     tab_groups: std::sync::Arc<Vec<TabGroup>>,
     /// The pages, and everything fetched and run for them.
     world: PageWorld,
+    /// The CSS-ready document actually built into the last content scene.
+    early_render_token: Option<(TabId, u64)>,
     /// When the current load started, so the spinner has something to turn by.
     load_started: std::time::Instant,
     /// Whether the browser's own interface is drawn at all.
@@ -116,6 +118,8 @@ pub struct Browser {
     cursor: Cursor,
     /// The one UI root that owns keyboard, text/IME, clipboard, and a11y focus.
     keyboard_surface: UiSurfaceId,
+    /// A frame with exclusive keyboard ownership, even if it cannot receive input.
+    frame_keyboard: Option<input::FrameKeyboard>,
     /// What the open context menu was asked about, while it is open.
     ///
     /// Kept here rather than on the menu because it is a fact about the
@@ -266,6 +270,7 @@ impl Browser {
             active: 0,
             closed_tabs: std::collections::VecDeque::new(),
             tab_groups: std::sync::Arc::default(),
+            early_render_token: None,
             load_started: std::time::Instant::now(),
             interface: true,
             window_visible: true,
@@ -286,6 +291,7 @@ impl Browser {
             pointer: (0.0, 0.0),
             cursor: Cursor::Default,
             keyboard_surface: SURFACE_CHROME,
+            frame_keyboard: None,
             context_target: None,
             settings: SettingsSurface::with(settings),
             profile: crate::profile::ProfileMode::Ephemeral,
@@ -446,6 +452,9 @@ impl Browser {
     /// the focus-loss rule and the parent-destruction rule at once: switching
     /// tabs, opening a browser page, or pressing into the panel all arrive here.
     fn activate_surface(&mut self, surface: UiSurfaceId) {
+        if surface != SURFACE_PAGE {
+            self.clear_frame_keyboard();
+        }
         if self.keyboard_surface == surface {
             return;
         }
@@ -482,6 +491,15 @@ mod system_page_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod early_render_tests;
+
+#[cfg(test)]
+mod css_discovery_tests;
+
+#[cfg(test)]
+mod indexeddb_tests;
 
 #[cfg(test)]
 mod find_tests;

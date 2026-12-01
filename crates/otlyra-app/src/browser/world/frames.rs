@@ -7,6 +7,9 @@
 //! page and which element it belongs to, and how big that element's content
 //! box is — and that it is drawn into its element instead of into the window.
 //!
+//! A direct, unsandboxed same-origin frame can receive presses and edit text
+//! using its own document's focus; it does not share the parent's keyboard.
+//!
 //! It is drawn the way a canvas is: its display list, built at the size of
 //! the element's content box, is rasterized and handed to the parent page as
 //! the element's picture. A frame redraws when its own page changed, at most
@@ -28,8 +31,7 @@
 //!   the window drops what it cannot place.
 //!
 //! # Not yet
-//! - Input: clicks, keys and wheel inside a frame go to its element in the
-//!   parent. Its own scrolling with them.
+//! - Scroll, nested frame input and focus traversal between documents.
 //! - `contentWindow`, `contentDocument`, `window.frames`, `postMessage`.
 //! - `loading=lazy`, `sandbox`, navigation of a frame by its own script.
 
@@ -39,7 +41,7 @@ use std::time::{Duration, Instant};
 use otlyra_dom::{Document, NodeId};
 
 use super::PageWorld;
-use crate::browser::TabId;
+use crate::browser::{TabId, input::FrameHit};
 
 /// How many frames one document may have. Pages carry a handful; past this a
 /// page is an ad farm, and every frame is an isolate.
@@ -67,11 +69,12 @@ pub(super) struct ChildFrame {
     element: NodeId,
     /// The address its document was loaded from.
     source: String,
+    /// Sandbox at creation. Removing the attribute does not unsandbox this load.
+    sandboxed: bool,
     /// The element's content box, in the parent's logical pixels.
     size: (f32, f32),
-    /// The frame's page as it was last drawn: its build and scroll counts and
-    /// the size it was drawn at.
-    drawn: Option<(u64, u64, (f32, f32))>,
+    /// The last drawn document, its build and scroll counts, and its size.
+    drawn: Option<(u64, u64, u64, (f32, f32))>,
     /// When it was last drawn.
     drawn_at: Option<Instant>,
 }
@@ -82,6 +85,7 @@ struct Wanted {
     parent_generation: u64,
     element: NodeId,
     source: String,
+    sandboxed: bool,
     size: (f32, f32),
 }
 
@@ -134,6 +138,141 @@ impl PageWorld {
         let frame = self.frames.get(&tab)?;
         let page = self.slots.get(&frame.parent)?.page.as_ref()?;
         Some(page.url().to_string())
+    }
+
+    /// Only give the shared IndexedDB store to a tuple origin with a known
+    /// browsing context. Until there is third-party storage partitioning,
+    /// deny it to foreign and sandboxed frames rather than sharing the
+    /// first-party store with them. A parent already denied access cannot
+    /// grant it to a descendant.
+    pub(super) fn can_use_indexed_db(&self, tab: TabId, loaded: &crate::fetcher::Loaded) -> bool {
+        let Ok(url) = url::Url::parse(&loaded.final_url) else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        if loaded.response_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-security-policy")
+                && value
+                    .split([',', ';'])
+                    .filter_map(|directive| directive.split_ascii_whitespace().next())
+                    .any(|directive| directive.eq_ignore_ascii_case("sandbox"))
+        }) {
+            return false;
+        }
+        let Some(frame) = self.frames.get(&tab) else {
+            return true;
+        };
+        let Some(parent) = self.slots.get(&frame.parent) else {
+            return false;
+        };
+        !frame.sandboxed
+            && parent.indexed_db_allowed
+            && parent.generation == frame.parent_generation
+            && parent.page.as_ref().is_some_and(|page| {
+                page.url().origin() == url.origin()
+                    && page.document().attr(frame.element, "sandbox").is_none()
+            })
+    }
+
+    /// Translate a hit on a top-level document's frame element into child CSS
+    /// pixels. Even a frame that cannot receive input owns its content area.
+    pub(in crate::browser) fn frame_hit(
+        &self,
+        parent: TabId,
+        element: NodeId,
+        x: f64,
+        y: f64,
+    ) -> Option<FrameHit> {
+        let slot = self.slots.get(&parent)?;
+        let parent_page = slot.page.as_ref()?;
+        if parent_page
+            .document()
+            .get(element)?
+            .element()?
+            .name
+            .local
+            .as_ref()
+            != "iframe"
+        {
+            return None;
+        }
+        let (id, _) = self.frames.iter().find(|(_, frame)| {
+            frame.parent == parent
+                && frame.parent_generation == slot.generation
+                && frame.element == element
+        })?;
+        let rect = parent_page.frame_content_rect(element)?;
+        let x = x - f64::from(rect.x);
+        let y = y - f64::from(rect.y);
+        if x < 0.0 || y < 0.0 || x >= f64::from(rect.width) || y >= f64::from(rect.height) {
+            return None;
+        }
+        let generation = self.slots.get(id)?.generation;
+        Some(FrameHit {
+            id: *id,
+            generation,
+            x,
+            y,
+        })
+    }
+
+    /// Input eligibility, not permission for either document to access the
+    /// other's DOM or script isolate.
+    pub(in crate::browser) fn accepts_frame_input(
+        &self,
+        parent: TabId,
+        id: TabId,
+        generation: u64,
+    ) -> bool {
+        let Some((frame, child, outer)) = self
+            .frames
+            .get(&id)
+            .zip(self.slots.get(&id))
+            .zip(self.slots.get(&parent))
+            .map(|((frame, child), outer)| (frame, child, outer))
+        else {
+            return false;
+        };
+        let Some((child_page, outer_page)) = child.page.as_ref().zip(outer.page.as_ref()) else {
+            return false;
+        };
+        let document = outer_page.document();
+        let connected =
+            std::iter::successors(Some(frame.element), |node| document.get(*node)?.parent)
+                .any(|node| node == document.root());
+        if frame.parent != parent
+            || frame.parent_generation != outer.generation
+            || self.frames.contains_key(&parent)
+            || frame.sandboxed
+            || !connected
+            || child.generation != generation
+            || child.pending.is_some()
+            || outer.pending.is_some()
+            || !frame
+                .drawn
+                .is_some_and(|(drawn, _, _, size)| drawn == generation && size == frame.size)
+            || document.attr(frame.element, "sandbox").is_some()
+            || frame_source(outer_page.document(), frame.element, outer_page.base_url()).as_deref()
+                != Some(frame.source.as_str())
+        {
+            return false;
+        }
+        let outer_origin = outer_page.url().origin();
+        matches!(outer_page.url().scheme(), "http" | "https")
+            && matches!(child_page.url().scheme(), "http" | "https")
+            && child_page.url().origin() == outer_origin
+            && url::Url::parse(&frame.source).is_ok_and(|src| src.origin() == outer_origin)
+    }
+
+    /// A focused field must visibly react to input, rather than waiting for
+    /// the next periodic reraster of its embedding element.
+    pub(in crate::browser) fn draw_frame_after_input(&mut self, id: TabId) {
+        if let Some(frame) = self.frames.get_mut(&id) {
+            frame.drawn_at = None;
+        }
+        self.draw_frame(id);
     }
 
     /// Why a document may not be shown in the frame `tab`, if it may not: its
@@ -240,6 +379,7 @@ impl PageWorld {
                     parent_generation: slot.generation,
                     element,
                     source,
+                    sandboxed: document.attr(element, "sandbox").is_some(),
                     size: page.content_size_of(element).unwrap_or(DEFAULT_SIZE),
                 });
             }
@@ -258,6 +398,7 @@ impl PageWorld {
                 parent_generation: want.parent_generation,
                 element: want.element,
                 source: want.source,
+                sandboxed: want.sandboxed,
                 size: want.size,
                 drawn: None,
                 drawn_at: None,
@@ -345,13 +486,16 @@ impl PageWorld {
         {
             return;
         }
+        let Some(child_generation) = self.slots.get(&id).map(|slot| slot.generation) else {
+            return;
+        };
         let scale = self.environment.viewport.scale;
         let Some((page, text)) = self.page_and_text(id) else {
             return;
         };
         let (width, height) = (size.0.max(1.0), size.1.max(1.0));
         let list = page.build_display_list(text, width, height, 0.0);
-        let state = (page.builds(), page.scrolls(), size);
+        let state = (child_generation, page.builds(), page.scrolls(), size);
         if drawn == Some(state) {
             return;
         }

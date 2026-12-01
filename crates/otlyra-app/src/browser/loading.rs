@@ -240,6 +240,48 @@ impl Browser {
         }
     }
 
+    /// Socket automation can decide what happens to downloads only when it
+    /// drives an in-memory browser. It never inherits a regular profile.
+    pub(crate) fn set_bidi_download_policy(&mut self, policy: downloads::DownloadPolicy) -> bool {
+        if self.profile.directory().is_some() {
+            return false;
+        }
+        self.downloads.policy = policy;
+        true
+    }
+
+    pub(super) fn save_automated_download(&mut self, id: downloads::DownloadId) {
+        if self.profile.directory().is_some() {
+            return;
+        }
+        let downloads::DownloadPolicy::Allow(directory) = &self.downloads.policy else {
+            return;
+        };
+        let Some(download) = self.downloads.get(id) else {
+            return;
+        };
+        if download.saving_to().is_some() {
+            return;
+        }
+        let directory = directory.clone();
+        let filename = download.filename().to_owned();
+        let bytes = download.payload();
+        self.downloads
+            .mark_saving(id, directory.path().to_string_lossy(), None);
+        self.downloads_writer
+            .save_automated(id, directory, filename, bytes);
+    }
+
+    /// The socket has answered browser.close and is about to leave the
+    /// process. Finish writes accepted before the client's close command.
+    pub(crate) fn finish_bidi_downloads(&mut self) {
+        if !matches!(self.downloads.policy, downloads::DownloadPolicy::Native)
+            && self.downloads_writer.has_tasks()
+        {
+            crate::io::shared().block_on(self.downloads_writer.finish());
+        }
+    }
+
     /// What came back for a tab was an attachment: keep it as a download and
     /// show the page that names it.
     fn attachment_arrived(
@@ -249,6 +291,9 @@ impl Browser {
         loaded: crate::fetcher::Loaded,
         recorded: Option<String>,
     ) {
+        if matches!(self.downloads.policy, downloads::DownloadPolicy::Deny) {
+            return;
+        }
         let final_url = loaded.final_url;
         let size = loaded.bytes.len();
         let recorded_id = self.downloads.record(
@@ -261,19 +306,27 @@ impl Browser {
         // The preference decides here rather than on the page: an automatic
         // download is one nobody pressed anything for, so the write has to
         // start where the bytes arrive.
-        if let Some(id) = recorded_id
-            && !self.settings.settings.asks_where_to_save()
-            && let Some(directory) = self.settings.settings.download_directory()
-            && let Some(bytes) = self.downloads.get(id).map(downloads::Download::payload)
-        {
-            self.start_save(
-                id,
-                downloads::Destination::Into {
-                    directory,
-                    filename: filename.clone(),
-                },
-                bytes,
-            );
+        if let Some(id) = recorded_id {
+            match &self.downloads.policy {
+                downloads::DownloadPolicy::Allow(_) => self.save_automated_download(id),
+                downloads::DownloadPolicy::Native => {
+                    if !self.settings.settings.asks_where_to_save()
+                        && let Some(directory) = self.settings.settings.download_directory()
+                        && let Some(bytes) =
+                            self.downloads.get(id).map(downloads::Download::payload)
+                    {
+                        self.start_save(
+                            id,
+                            downloads::Destination::Into {
+                                directory,
+                                filename: filename.clone(),
+                            },
+                            bytes,
+                        );
+                    }
+                }
+                downloads::DownloadPolicy::Confirm | downloads::DownloadPolicy::Deny => {}
+            }
         }
 
         let tab = &mut self.tabs[index];

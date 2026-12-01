@@ -753,6 +753,7 @@ struct Appearance {
     drop_group: Option<TabGroupId>,
     active: usize,
     history: (bool, bool),
+    navigation_loading: bool,
     spinner: Option<f32>,
     pointer: (f64, f64),
     pointer_down: bool,
@@ -2686,6 +2687,7 @@ impl BrowserUi {
             active,
             history,
             spinner,
+            tabs.get(active).is_some_and(|tab| tab.loading),
             text,
         )
     }
@@ -2700,6 +2702,7 @@ impl BrowserUi {
         active: usize,
         history: (bool, bool),
         spinner: Option<f32>,
+        navigation_loading: bool,
         text: &mut TextEngine,
     ) -> Arc<DisplayList> {
         // Before the key is taken, so a frame that has to slide is the frame
@@ -2778,6 +2781,7 @@ impl BrowserUi {
             drop_group: self.drag.and_then(|drag| drag.drop_group),
             active,
             history,
+            navigation_loading,
             spinner,
             // A pointer over the page below hovers nothing in the toolbar, so its
             // exact position there is not something the toolbar is drawn from:
@@ -3034,7 +3038,7 @@ impl BrowserUi {
         let toolbar_appearance = ToolbarAppearance {
             width: appearance.width - appearance.chrome_left(),
             history: appearance.history,
-            loading: appearance.spinner.is_some(),
+            loading: appearance.navigation_loading,
             address: Arc::clone(&appearance.address),
             caret: appearance.caret,
             selection: appearance.selection.clone(),
@@ -3151,7 +3155,7 @@ impl BrowserUi {
             let theme = self.theme.clone();
             let focus = self.focus.clone();
             self.toolbar_tree.replace_with_dirty(
-                toolbar(&theme, &focus, self, history, spinner),
+                toolbar(&theme, &focus, self, history, appearance.navigation_loading),
                 if toolbar_semantics_dirty {
                     UiDirty::SEMANTICS
                 } else {
@@ -4149,7 +4153,7 @@ fn toolbar(
     focus: &Focus,
     ui: &BrowserUi,
     history: (bool, bool),
-    spinner: Option<f32>,
+    loading: bool,
 ) -> Child<UiAction> {
     let (can_go_back, can_go_forward) = history;
 
@@ -4171,8 +4175,8 @@ fn toolbar(
         "Forward",
         |list, rect, color| icon::chevron(list, rect, icon::Direction::Right, color),
     );
-    let reload = match spinner {
-        Some(_) => controls::icon_button(
+    let reload = match loading {
+        true => controls::icon_button(
             theme,
             focus,
             UiAction::Stop,
@@ -4180,7 +4184,7 @@ fn toolbar(
             "Stop loading",
             icon::cross,
         ),
-        None => controls::icon_button(
+        false => controls::icon_button(
             theme,
             focus,
             UiAction::Reload,
@@ -4321,6 +4325,27 @@ pub fn paint_blank_page(
         "Type a URL above",
         width,
         caption_y,
+        theme.ink_dim,
+    );
+}
+
+/// A pending navigation can have no page to show yet. It is not a blank tab
+/// waiting for an address or an error; the toolbar remains available.
+pub(crate) fn paint_waiting_page(
+    list: &mut DisplayList,
+    theme: &Theme,
+    width: f64,
+    height: f64,
+    text: &mut TextEngine,
+) {
+    fill_rounded(list, Rect::new(0.0, 0.0, width, height), theme.raised, 0.0);
+    let middle = UI_HEIGHT + (height - UI_HEIGHT).max(0.0) / 2.0;
+    centred_text(
+        &mut Cx::new(text),
+        list,
+        "Opening page…",
+        width,
+        middle,
         theme.ink_dim,
     );
 }
@@ -4884,15 +4909,13 @@ mod tests {
                 .iter()
                 .any(|node| node.label == "Remove bookmark")
         );
-        ui.build_display_list(
-            900.0,
-            640.0,
-            &labels(2),
-            0,
-            (true, true),
-            Some(0.25),
-            &mut text,
-        );
+        let mut tabs = labels(2);
+        tabs[1].loading = true;
+        ui.build_display_list(900.0, 640.0, &tabs, 0, (true, true), Some(0.25), &mut text);
+        assert!(ui.describe().iter().any(|node| node.label == "Reload"));
+
+        tabs[0].loading = true;
+        ui.build_display_list(900.0, 640.0, &tabs, 0, (true, true), Some(0.25), &mut text);
         assert!(
             ui.describe()
                 .iter()

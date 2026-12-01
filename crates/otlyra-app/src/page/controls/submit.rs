@@ -53,25 +53,22 @@ impl PageScene {
     /// interacted with at the same time, so that `:user-invalid` lights up the
     /// fields that are wrong the moment the reader tries to send.
     fn validate(&mut self, form: NodeId) -> bool {
-        let fields: Vec<NodeId> = descendants_of(&self.document, self.document.root())
-            .into_iter()
-            .filter(|&node| {
-                otlyra_dom::form::form_owner(&self.document, node) == Some(form)
-                    && otlyra_dom::form::is_validated(&self.document, node)
-            })
-            .collect();
-        let mut ok = true;
-        for field in fields {
-            if otlyra_dom::form::validity(&self.document, self.document.form(), field).is_invalid()
-            {
-                ok = false;
-                self.document.form_mut().note_interaction(field);
-            }
+        let invalid =
+            otlyra_dom::form::invalid_controls(&self.document, self.document.form(), form);
+        if invalid.is_empty() {
+            return true;
         }
-        if !ok {
-            self.invalidate_styles();
+        for &field in &invalid {
+            self.document.form_mut().note_interaction(field);
         }
-        ok
+        self.pending_invalid = invalid;
+        self.invalidate_styles();
+        false
+    }
+
+    /// Take the invalid-control snapshot for a blocked native submission.
+    pub fn take_invalid_controls(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pending_invalid)
     }
 
     /// Send the form `submitter` belongs to, unless it says not to check first.

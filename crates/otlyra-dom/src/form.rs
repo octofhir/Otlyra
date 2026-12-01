@@ -263,6 +263,8 @@ struct ControlValue {
     checked: Option<bool>,
     /// Set once the reader has typed; the `value` attribute stands until then.
     value: Option<String>,
+    /// Length constraints apply to a user edit, not a script's assignment.
+    user_value: bool,
     /// Set once the reader has changed the selection of an `<option>`.
     selected: Option<bool>,
     /// The files the reader chose, for a file picker.
@@ -284,6 +286,8 @@ struct ControlValue {
     /// invalid the moment the page loads, and telling the reader so before they
     /// have touched it is how a form turns red on arrival.
     interacted: bool,
+    /// The error message set by the page through `setCustomValidity()`.
+    custom_error: String,
 }
 
 /// The state a document's controls hold, beside the document.
@@ -403,12 +407,41 @@ impl FormState {
 
     /// Set what `id` holds, and remember that the reader set it.
     pub fn set_value(&mut self, id: NodeId, value: String) {
+        self.set_control_value(id, value, true);
+    }
+
+    fn set_control_value(&mut self, id: NodeId, value: String, user_value: bool) {
         let control = self.controls.entry(id).or_default();
         control.value = Some(value);
+        control.user_value = user_value;
         // Whatever was half-typed is gone: a value written from outside — a reset,
         // a suggestion taken, a script one day — is the whole of what the control
         // shows.
         control.draft = None;
+    }
+
+    /// Update the dirty value as a script assignment, not a user edit.
+    pub fn set_script_value(&mut self, id: NodeId, value: String) {
+        self.set_control_value(id, value, false);
+    }
+
+    /// The message set by the page, or an empty string when it cleared the error.
+    #[must_use]
+    pub fn custom_error(&self, id: NodeId) -> &str {
+        self.controls
+            .get(&id)
+            .map_or("", |control| control.custom_error.as_str())
+    }
+
+    /// Set or clear the element's custom validation error.
+    pub fn set_custom_error(&mut self, id: NodeId, message: String) {
+        if message.is_empty() {
+            if let Some(control) = self.controls.get_mut(&id) {
+                control.custom_error.clear();
+            }
+        } else {
+            self.controls.entry(id).or_default().custom_error = message;
+        }
     }
 
     /// The files a picker holds.
@@ -458,8 +491,26 @@ impl FormState {
     /// This is what a reset button does: not "set every value to empty", but "let
     /// the markup speak again".
     pub fn reset(&mut self, document: &Document, form: Option<NodeId>) {
-        self.controls
-            .retain(|&id, _| form_owner(document, id) != form);
+        self.controls.retain(|&id, value| {
+            let owner = owning_select(document, id)
+                .filter(|_| is_element(document, id, "option"))
+                .map_or_else(
+                    || form_owner(document, id),
+                    |select| form_owner(document, select),
+                );
+            if owner != form {
+                return true;
+            }
+            if value.custom_error.is_empty() {
+                return false;
+            }
+            let custom_error = std::mem::take(&mut value.custom_error);
+            *value = ControlValue {
+                custom_error,
+                ..ControlValue::default()
+            };
+            true
+        });
     }
 }
 
@@ -649,40 +700,21 @@ pub fn radio_group(document: &Document, id: NodeId) -> Vec<NodeId> {
     if Control::of(document, id) != Some(Control::Input(InputKind::Radio)) {
         return vec![id];
     }
-    let name = document
-        .attr(id, "name")
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
+    let name = document.attr(id, "name").filter(|name| !name.is_empty());
     let Some(name) = name else {
         return vec![id];
     };
     let owner = form_owner(document, id);
 
-    let mut group = Vec::new();
-    let mut stack = vec![document.root()];
-    let mut order = Vec::new();
-    while let Some(node) = stack.pop() {
-        order.push(node);
-        stack.extend(
-            document
-                .children(node)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev(),
-        );
-    }
-    for node in order {
-        if Control::of(document, node) != Some(Control::Input(InputKind::Radio)) {
-            continue;
-        }
-        let matches_name = document
-            .attr(node, "name")
-            .is_some_and(|other| other == name);
-        if matches_name && form_owner(document, node) == owner {
-            group.push(node);
-        }
-    }
-    if group.is_empty() { vec![id] } else { group }
+    let root = document.tree_root_of(id);
+    std::iter::once(root)
+        .chain(descendants(document, root))
+        .filter(|&node| {
+            Control::of(document, node) == Some(Control::Input(InputKind::Radio))
+                && document.attr(node, "name") == Some(name)
+                && form_owner(document, node) == owner
+        })
+        .collect()
 }
 
 /// The control a `<label>` names, if any.
@@ -719,18 +751,19 @@ pub fn labeled_control(document: &Document, label: NodeId) -> Option<NodeId> {
 /// The `<form>` that owns `id`, by its `form` attribute or by containment.
 #[must_use]
 pub fn form_owner(document: &Document, id: NodeId) -> Option<NodeId> {
-    let named = document.attr(id, "form").map(str::to_owned);
-    if let Some(named) = named {
-        return descendants(document, document.root())
+    if let Some(named) = document.attr(id, "form")
+        && document.is_connected(id)
+    {
+        return descendants(document, document.tree_root_of(id))
             .into_iter()
             .find(|&node| {
-                is_element(document, node, "form")
-                    && document
-                        .get(node)
-                        .and_then(|inner| inner.element())
-                        .and_then(ElementIdExt::element_id)
-                        == Some(named.as_str())
-            });
+                document
+                    .get(node)
+                    .and_then(|inner| inner.element())
+                    .and_then(ElementIdExt::element_id)
+                    == Some(named)
+            })
+            .filter(|&node| is_element(document, node, "form"));
     }
     let mut ancestor = document.get(id).and_then(|node| node.parent);
     while let Some(current) = ancestor {
@@ -747,9 +780,18 @@ pub fn form_owner(document: &Document, id: NodeId) -> Option<NodeId> {
 pub fn is_submit_button(document: &Document, id: NodeId) -> bool {
     match Control::of(document, id) {
         Some(Control::Input(kind)) => matches!(kind, InputKind::Submit | InputKind::Image),
-        Some(Control::Button) => document
-            .attr(id, "type")
-            .is_none_or(|kind| kind.eq_ignore_ascii_case("submit")),
+        Some(Control::Button) => {
+            let kind = document.attr(id, "type").unwrap_or("");
+            kind.eq_ignore_ascii_case("submit")
+                || (!kind.eq_ignore_ascii_case("button")
+                    && !kind.eq_ignore_ascii_case("reset")
+                    && document.attr(id, "command").is_none()
+                    && document.attr(id, "commandfor").is_none()
+                    && document
+                        .get(id)
+                        .and_then(|node| node.parent)
+                        .is_none_or(|parent| !is_element(document, parent, "select")))
+        }
         _ => false,
     }
 }
@@ -977,6 +1019,8 @@ pub struct Validity {
     pub step_mismatch: bool,
     /// Not a value of this kind at all: letters in a number.
     pub bad_input: bool,
+    /// The page set a nonempty error message for this control.
+    pub custom_error: bool,
 }
 
 impl Validity {
@@ -989,37 +1033,30 @@ impl Validity {
 
 /// Whether `id` is a control whose value is checked at all.
 ///
-/// HTML calls the ones that are not *barred from constraint validation*: a button
-/// has nothing to check, a disabled control is not submitted, a read-only one
-/// cannot be corrected, and a control inside a `<datalist>` is a suggestion rather
-/// than an answer.
+/// A disabled control is not submitted, a read-only field cannot be corrected, and
+/// a control inside a `<datalist>` is a suggestion rather than an answer.
 #[must_use]
 pub fn is_validated(document: &Document, id: NodeId) -> bool {
     let Some(control) = Control::of(document, id) else {
         return false;
     };
-    match control {
-        Control::Input(kind) => {
-            if kind.is_button() || kind == InputKind::Hidden {
-                return false;
-            }
-        }
-        Control::Select | Control::Textarea => {}
-        _ => return false,
-    }
-    if is_disabled(document, id) || has_readonly_attribute(document, id) {
-        return false;
-    }
-    !has_ancestor(document, id, "datalist")
+    let candidate = match control {
+        Control::Input(InputKind::Hidden | InputKind::Button | InputKind::Reset) => false,
+        Control::Input(_) | Control::Textarea => document.attr(id, "readonly").is_none(),
+        Control::Button => is_submit_button(document, id),
+        Control::Select => true,
+        _ => false,
+    };
+    candidate && !is_disabled(document, id) && !has_ancestor(document, id, "datalist")
 }
 
 /// What is wrong with what `id` holds, if anything.
 #[must_use]
 pub fn validity(document: &Document, state: &FormState, id: NodeId) -> Validity {
-    let mut validity = Validity::default();
-    if !is_validated(document, id) {
-        return validity;
-    }
+    let mut validity = Validity {
+        custom_error: !state.custom_error(id).is_empty(),
+        ..Validity::default()
+    };
     let Some(control) = Control::of(document, id) else {
         return validity;
     };
@@ -1028,19 +1065,20 @@ pub fn validity(document: &Document, state: &FormState, id: NodeId) -> Validity 
     // Required and holding nothing. What "nothing" is differs by kind: a checkbox
     // is missing when it is not ticked, a radio group when none of it is, and a
     // select when what is chosen is the empty placeholder option.
-    if is_required(document, id) {
-        validity.value_missing = match control {
-            Control::Input(InputKind::Checkbox) => !state.checkedness(document, id),
-            Control::Input(InputKind::Radio) => !radio_group(document, id)
-                .into_iter()
-                .any(|member| state.checkedness(document, member)),
-            Control::Select => options_of(document, id)
-                .into_iter()
-                .find(|&option| state.selectedness(document, option))
-                .is_none_or(|option| option_value(document, option).is_empty()),
-            _ => value.is_empty(),
-        };
-    }
+    validity.value_missing = match control {
+        Control::Input(InputKind::Radio) => {
+            let group = radio_group(document, id);
+            group.iter().any(|&member| is_required(document, member))
+                && group
+                    .iter()
+                    .all(|&member| !state.checkedness(document, member))
+        }
+        _ if !is_required(document, id) => false,
+        Control::Input(InputKind::Checkbox) => !state.checkedness(document, id),
+        Control::Input(InputKind::File) => state.files(id).is_empty(),
+        Control::Select => select_value_missing(document, state, id),
+        _ => is_mutable(document, id) && value.is_empty(),
+    };
 
     if value.is_empty() {
         return validity;
@@ -1048,58 +1086,80 @@ pub fn validity(document: &Document, state: &FormState, id: NodeId) -> Validity 
 
     if let Control::Input(kind) = control {
         match kind {
-            // One `@`, something on each side of it, and a dot in the host. Not the
-            // whole of the specification's address grammar, which no reader has
-            // ever typed the edges of, but the part that catches a mistake.
             InputKind::Email => {
-                validity.type_mismatch = !looks_like_address(value);
+                let good_address = |address: &str| {
+                    looks_like_address(address.trim_matches(|c: char| c.is_ascii_whitespace()))
+                };
+                validity.type_mismatch = if is_multiple(document, id) {
+                    !value.split(',').all(good_address)
+                } else {
+                    !good_address(value)
+                };
             }
             // An absolute address: a scheme and something after it.
             InputKind::Url => {
                 validity.type_mismatch = !looks_like_url(value);
             }
             InputKind::Number | InputKind::Range => {
-                match value.trim().parse::<f64>() {
-                    Err(_) => validity.bad_input = true,
-                    Ok(number) => {
-                        let min = document
-                            .attr(id, "min")
-                            .and_then(|text| text.trim().parse::<f64>().ok());
-                        let max = document
-                            .attr(id, "max")
-                            .and_then(|text| text.trim().parse::<f64>().ok());
-                        if let Some(min) = min {
-                            validity.range_underflow = number < min;
-                        }
-                        if let Some(max) = max {
-                            validity.range_overflow = number > max;
-                        }
-                        // A step of `any` allows everything; the default step for
-                        // both of these kinds is one.
-                        let step = document.attr(id, "step").map_or(Some(1.0), |text| {
-                            if text.trim().eq_ignore_ascii_case("any") {
-                                None
-                            } else {
-                                text.trim().parse::<f64>().ok().filter(|&step| step > 0.0)
-                            }
-                        });
-                        if let Some(step) = step {
-                            let base = min.unwrap_or(0.0);
-                            let steps = (number - base) / step;
-                            validity.step_mismatch = (steps - steps.round()).abs() > 1e-9;
-                        }
-                    }
+                if let Some(number) = finite_number(value) {
+                    apply_range_constraints(
+                        document,
+                        id,
+                        &mut validity,
+                        number,
+                        finite_number,
+                        1.0,
+                        false,
+                    );
+                } else {
+                    validity.bad_input = true;
+                }
+            }
+            InputKind::Date
+            | InputKind::Month
+            | InputKind::Week
+            | InputKind::Time
+            | InputKind::DatetimeLocal => {
+                if let Some(number) = temporal_number(value, kind) {
+                    let default_step = if matches!(kind, InputKind::Time | InputKind::DatetimeLocal)
+                    {
+                        60.0
+                    } else {
+                        1.0
+                    };
+                    apply_range_constraints(
+                        document,
+                        id,
+                        &mut validity,
+                        number,
+                        |text| temporal_number(text, kind),
+                        default_step,
+                        kind == InputKind::Time,
+                    );
                 }
             }
             _ => {}
         }
     }
 
-    // Length is counted in characters rather than bytes, and only against what the
-    // reader typed: a `value` attribute longer than `maxlength` is the page's own
-    // doing and is not the reader's to correct.
-    if state.is_dirty(id) {
-        let characters = value.chars().count();
+    // Length is measured in UTF-16 code units, and only after a user edit.
+    if matches!(
+        control,
+        Control::Textarea
+            | Control::Input(
+                InputKind::Text
+                    | InputKind::Search
+                    | InputKind::Tel
+                    | InputKind::Url
+                    | InputKind::Email
+                    | InputKind::Password
+            )
+    ) && state
+        .controls
+        .get(&id)
+        .is_some_and(|control| control.user_value)
+    {
+        let characters = value.encode_utf16().count();
         if let Some(most) = document
             .attr(id, "maxlength")
             .and_then(|text| text.trim().parse::<usize>().ok())
@@ -1115,6 +1175,107 @@ pub fn validity(document: &Document, state: &FormState, id: NodeId) -> Validity 
     }
 
     validity
+}
+
+fn finite_number(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+fn apply_range_constraints(
+    document: &Document,
+    id: NodeId,
+    validity: &mut Validity,
+    number: f64,
+    parse: impl Fn(&str) -> Option<f64>,
+    default_step: f64,
+    periodic: bool,
+) {
+    let min = document.attr(id, "min").and_then(&parse);
+    let max = document.attr(id, "max").and_then(&parse);
+    if periodic && let Some((min, max)) = min.zip(max).filter(|(min, max)| min > max) {
+        // A time range such as 20:00–06:00 wraps around midnight. A time
+        // in the excluded interval is both underflowing and overflowing.
+        validity.range_underflow = max < number && number < min;
+        validity.range_overflow = validity.range_underflow;
+    } else {
+        validity.range_underflow = min.is_some_and(|min| number < min);
+        validity.range_overflow = max.is_some_and(|max| number > max);
+    }
+
+    let step = document.attr(id, "step").unwrap_or("").trim();
+    if !step.eq_ignore_ascii_case("any") {
+        let step = finite_number(step)
+            .filter(|&step| step > 0.0)
+            .unwrap_or(default_step);
+        let base = min
+            .or_else(|| document.attr(id, "value").and_then(parse))
+            .unwrap_or(0.0);
+        let steps = (number - base) / step;
+        validity.step_mismatch = steps.is_finite()
+            && (steps - steps.round()).abs() > 1e-9_f64.max(f64::EPSILON * steps.abs() * 4.0);
+    }
+}
+
+fn select_value_missing(document: &Document, state: &FormState, id: NodeId) -> bool {
+    let options = options_of(document, id);
+    let placeholder = options.first().copied().filter(|&option| {
+        display_size(document, id) == 1
+            && document.get(option).and_then(|option| option.parent) == Some(id)
+            && option_value(document, option).is_empty()
+    });
+    !options
+        .iter()
+        .any(|&option| Some(option) != placeholder && state.selectedness(document, option))
+}
+
+/// Invalid controls owned by this form, in tree order. A script can dispatch one
+/// event per control from the snapshot without validating a mutated list midway.
+#[must_use]
+pub fn invalid_controls(document: &Document, state: &FormState, form: NodeId) -> Vec<NodeId> {
+    if !is_element(document, form, "form") {
+        return Vec::new();
+    }
+    descendants(document, document.tree_root_of(form))
+        .into_iter()
+        .filter(|&id| {
+            is_validated(document, id)
+                && form_owner(document, id) == Some(form)
+                && validity(document, state, id).is_invalid()
+        })
+        .collect()
+}
+
+/// An error suitable for displaying beside an invalid control.
+#[must_use]
+pub fn validation_message<'a>(document: &Document, state: &'a FormState, id: NodeId) -> &'a str {
+    if !is_validated(document, id) {
+        return "";
+    }
+    let validity = validity(document, state, id);
+    if validity.custom_error {
+        state.custom_error(id)
+    } else if validity.value_missing {
+        "Fill in this field."
+    } else if validity.type_mismatch {
+        match Control::of(document, id) {
+            Some(Control::Input(InputKind::Email)) => "Enter an email address.",
+            Some(Control::Input(InputKind::Url)) => "Enter a URL.",
+            _ => "Enter a valid value.",
+        }
+    } else if validity.too_long {
+        "Shorten this value."
+    } else if validity.too_short {
+        "Lengthen this value."
+    } else if validity.range_underflow || validity.range_overflow {
+        "Enter a value within the allowed range."
+    } else if validity.step_mismatch || validity.bad_input {
+        "Enter a valid value."
+    } else {
+        ""
+    }
 }
 
 /// One file the reader handed to a page.
@@ -1433,6 +1594,99 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
+fn decimal(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn two_digits(value: &str) -> Option<u32> {
+    (value.len() == 2).then_some(())?;
+    decimal(value)
+}
+
+fn calendar_year(value: &str) -> Option<u32> {
+    (value.len() >= 4).then_some(())?;
+    decimal(value).filter(|&year| year >= 1)
+}
+
+fn calendar_month(value: &str) -> Option<(u32, u32)> {
+    let (year, month) = value.split_once('-')?;
+    let year = calendar_year(year)?;
+    let month = two_digits(month).filter(|&month| (1..=12).contains(&month))?;
+    Some((year, month))
+}
+
+// Ordinal days since 0001-01-01. In the proleptic Gregorian calendar this
+// was a Monday, which also gives an absolute weekday for ISO weeks.
+fn days_before_year(year: i64) -> i64 {
+    let year = year - 1;
+    year * 365 + year / 4 - year / 100 + year / 400
+}
+
+fn calendar_day(value: &str) -> Option<i64> {
+    let (month, day) = value.rsplit_once('-')?;
+    let (year, month) = calendar_month(month)?;
+    let day = two_digits(day).filter(|&day| (1..=days_in_month(year, month)).contains(&day))?;
+    let preceding_months: i64 = (1..month)
+        .map(|month| i64::from(days_in_month(year, month)))
+        .sum();
+    Some(days_before_year(i64::from(year)) + preceding_months + i64::from(day) - 1)
+}
+
+fn week_one_monday(year: i64) -> i64 {
+    let january_fourth = days_before_year(year) + 3;
+    january_fourth - january_fourth.rem_euclid(7)
+}
+
+fn clock_seconds(value: &str) -> Option<f64> {
+    let mut parts = value.split(':');
+    let hours = two_digits(parts.next()?).filter(|&hours| hours < 24)?;
+    let minutes = two_digits(parts.next()?).filter(|&minutes| minutes < 60)?;
+    let mut seconds = f64::from(hours * 3600 + minutes * 60);
+    if let Some(part) = parts.next() {
+        let (whole, fraction) = part
+            .split_once('.')
+            .map_or((part, None), |(whole, fraction)| (whole, Some(fraction)));
+        seconds += f64::from(two_digits(whole).filter(|&whole| whole < 60)?);
+        if let Some(fraction) = fraction {
+            let digits = u32::try_from(fraction.len())
+                .ok()
+                .filter(|&digits| digits <= 3)?;
+            seconds += f64::from(decimal(fraction)?) / f64::from(10_u32.pow(digits));
+        }
+    }
+    parts.next().is_none().then_some(seconds)
+}
+
+// Use the step attribute's units: days, months, ISO weeks or seconds.
+// The zero point is the standard default step base for each type.
+fn temporal_number(value: &str, kind: InputKind) -> Option<f64> {
+    const EPOCH: i64 = 719_162; // 1970-01-01
+    const WEEK_EPOCH: i64 = EPOCH - 3; // Monday of 1970-W01
+    match kind {
+        InputKind::Date => Some((calendar_day(value)? - EPOCH) as f64),
+        InputKind::Month => {
+            let (year, month) = calendar_month(value)?;
+            Some(((i64::from(year) - 1970) * 12 + i64::from(month) - 1) as f64)
+        }
+        InputKind::Week => {
+            let (year, week) = value.split_once("-W")?;
+            let year = i64::from(calendar_year(year)?);
+            let week = two_digits(week).filter(|&week| (1..=53).contains(&week))?;
+            let monday = week_one_monday(year) + 7 * (i64::from(week) - 1);
+            (monday < week_one_monday(year + 1)).then_some(((monday - WEEK_EPOCH) / 7) as f64)
+        }
+        InputKind::Time => clock_seconds(value),
+        InputKind::DatetimeLocal => {
+            let (day, time) = value.split_once(['T', ' '])?;
+            Some((calendar_day(day)? - EPOCH) as f64 * 86_400.0 + clock_seconds(time)?)
+        }
+        _ => None,
+    }
+}
+
 /// How a `<meter>`'s value reads against the range it was told is good.
 ///
 /// Three levels rather than a number, because that is what a meter says: the same
@@ -1673,18 +1927,24 @@ fn has_ancestor(document: &Document, id: NodeId, name: &str) -> bool {
     false
 }
 
-/// One `@`, something on each side, and a dot in the host.
+/// HTML's email syntax, with one or more ASCII domain labels.
 fn looks_like_address(value: &str) -> bool {
-    let mut parts = value.split('@');
-    let (Some(local), Some(host), None) = (parts.next(), parts.next(), parts.next()) else {
+    let Some((local, host)) = value.split_once('@') else {
         return false;
     };
     !local.is_empty()
-        && !host.is_empty()
-        && host.contains('.')
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !value.contains(char::is_whitespace)
+        && local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*/+=?^_`{|}~-".contains(&c))
+        && host.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() <= 63
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        })
 }
 
 /// A scheme, a colon, and something after it.

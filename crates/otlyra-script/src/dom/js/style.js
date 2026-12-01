@@ -68,6 +68,9 @@ const propertyName = (name) => {
 };
 
 const hyphenate = (name) => name.replace(/[A-Z]/g, (letter) => '-' + letter.toLowerCase());
+const nativeParseDisplay = take(Element, '__otlyraParseDisplay');
+const nativeInlineDisplay = take(Element.prototype, '__otlyraInlineDisplay');
+const nativeEditDisplay = take(Element.prototype, '__otlyraEditDisplay');
 
 class CSSStyleDeclaration {
   #owner;
@@ -111,20 +114,45 @@ class CSSStyleDeclaration {
   }
 
   getPropertyValue(name) {
-    return this.#declarations().get(propertyName(name)) ?? '';
+    const property = propertyName(name);
+    if (property === 'display') return nativeInlineDisplay.call(this.#owner)?.[0] ?? '';
+    return this.#declarations().get(property) ?? '';
   }
 
-  setProperty(name, value) {
-    const map = this.#declarations();
+  getPropertyPriority(name) {
+    if (propertyName(name) === 'display') return nativeInlineDisplay.call(this.#owner)?.[1] ?? '';
+    return '';
+  }
+
+  #editDisplay(value, important) {
+    const text = nativeEditDisplay.call(this.#owner, value, important);
+    if (text !== null && text !== undefined) this.#owner.setAttribute('style', text);
+  }
+
+  setProperty(name, value, priority = '') {
     const property = propertyName(name);
+    if (property === 'display') {
+      const string = value == null ? '' : String(value);
+      const flag = String(priority).toLowerCase();
+      if (string === '' || flag === '' || flag === 'important') {
+        this.#editDisplay(string, flag === 'important');
+      }
+      return;
+    }
+    const map = this.#declarations();
     if (value === null || value === undefined || value === '') map.delete(property);
     else map.set(property, String(value));
     this.#write(map);
   }
 
   removeProperty(name) {
-    const map = this.#declarations();
     const property = propertyName(name);
+    if (property === 'display') {
+      const had = nativeInlineDisplay.call(this.#owner)?.[0] ?? '';
+      this.#editDisplay('', false);
+      return had;
+    }
+    const map = this.#declarations();
     const had = map.get(property) ?? '';
     map.delete(property);
     this.#write(map);
@@ -171,9 +199,6 @@ Object.defineProperty(CSSStyleDeclaration.prototype, 'cssFloat', {
   },
   enumerable: true,
   configurable: true,
-});
-method(CSSStyleDeclaration.prototype, 'getPropertyPriority', function getPropertyPriority() {
-  return '';
 });
 readonly(CSSStyleDeclaration.prototype, 'parentRule', null);
 defineGlobal('CSSStyleDeclaration', CSSStyleDeclaration);
@@ -272,6 +297,10 @@ class ComputedStyleDeclaration extends CSSStyleDeclaration {
     if (value !== null && value !== undefined) return value;
     if (UNCOMPUTED_INITIAL.has(property)) return UNCOMPUTED_INITIAL.get(property);
     return super.getPropertyValue(property);
+  }
+
+  getPropertyPriority() {
+    return '';
   }
 
   setProperty() {

@@ -1,0 +1,14 @@
+.markers {
+    display: flex;
+}
+
+#marker-a,
+#marker-b {
+    width: 96px;
+    height: 96px;
+}
+
+#marker-a { background: #9412c7; }
+#marker-b { background: #19c58e; }
+.done #marker-a { background: #d36917; }
+.done #marker-b { background: #2765d9; }

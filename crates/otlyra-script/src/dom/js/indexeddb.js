@@ -1,19 +1,16 @@
 // ------------------------------------------------------------- IndexedDB
-// IndexedDB 3.0, kept in memory for as long as the document is: a page reads
-// back what it wrote, and nothing outlives it — what a private window gives.
-// Pages open a database at load whether or not they need one (an error
-// tracker's queue, a framework's cache), and one that is missing stops the
-// script that asked.
-//
-// The model is the specification's, kept small:
+// Small IndexedDB implementation. The host owns the origin's committed state;
+// connections, handles and request queues are local to this realm.
 // - A database is named object stores of records sorted by key; an index is
 //   recomputed from its store when it is asked, which is linear in the store
 //   and plenty for what a page keeps in a tab.
 // - Values are stored and handed back as structured clones, so a record never
 //   changes under a page that keeps a reference to what it put.
 // - A transaction runs its requests in order, one task each, firing success
-//   or error at the request; it commits once a task passes with nothing left
-//   to run, and an abort puts every store it wrote back as it found it.
+//   or error at the request. The transaction's private snapshot is only
+//   published once, before its complete event. Concurrent stale writers abort
+//   rather than overwrite newer data. This version does not implement a
+//   cross-realm connection scheduler or `versionchange`/`blocked` delivery.
 
 const IDB_EVENT_TYPES = {
   request: ['success', 'error'],
@@ -24,6 +21,28 @@ const IDB_EVENT_TYPES = {
 
 const idbError = (name, message) => new DOMException(message, name);
 const idbTask = (callback) => setTimeout(callback, 0);
+const idbStructuredClone = structuredClone;
+const idbCloneTypeError = TypeError;
+
+const idbCloneForStorage = (value) => {
+  let clone;
+  try {
+    clone = idbStructuredClone(value);
+  } catch (error) {
+    // The host currently marks its native clone error in a TypeError
+    // message. Expose the IndexedDB exception at the browser API boundary,
+    // without replacing exceptions thrown by an ordinary author getter.
+    if (error instanceof idbCloneTypeError && typeof error.message === 'string' &&
+        error.message.endsWith('could not be cloned (DataCloneError)')) {
+      throw idbError('DataCloneError', error.message);
+    }
+    throw error;
+  }
+  // The graph also has to be legal for storage, not merely cloneable in
+  // this realm. Refuse an unsupported value at the request call.
+  cloneSerialize(clone, true);
+  return clone;
+};
 
 // Keys (§2.6, §7.1 "compare two keys"): numbers, dates, strings, binary and
 // arrays of keys, in that order from least.
@@ -207,9 +226,42 @@ const nameList = (names) => {
   return list;
 };
 
-// What the document keeps: database name → { version, stores }, where a
-// store is { name, keyPath, autoIncrement, current, records, indexes }.
-const idbDatabases = new Map();
+// The stored value is a versioned structured-clone graph. In particular Maps
+// in the schema and cyclic record data must not be flattened by plain JSON.
+const idbStorageError = () => idbError('SecurityError', 'IndexedDB is unavailable for this origin');
+const idbSnapshotError = () => idbError('UnknownError', 'IndexedDB could not read the committed database');
+const idbRequireStorage = () => {
+  // `open` and `deleteDatabase` reject opaque origins before returning a
+  // request. The operation reads its actual snapshot when its task runs.
+  if (nativeIdbNames() === 'null') throw idbStorageError();
+};
+const idbSnapshot = (name) => {
+  try {
+    const snapshot = JSON.parse(nativeIdbRead(name));
+    if (snapshot === null) throw idbStorageError();
+    if (typeof snapshot.revision !== 'string') throw idbSnapshotError();
+    if (snapshot.value === null) return { revision: snapshot.revision, data: null };
+    if (typeof snapshot.value !== 'string') throw idbSnapshotError();
+    const stored = cloneDeserialize(snapshot.value);
+    const data = stored?.data;
+    if (stored?.format !== 1 || typeof data?.instance !== 'string' ||
+        !Number.isSafeInteger(data.version) || data.version < 1 || !(data.stores instanceof Map)) {
+      throw idbSnapshotError();
+    }
+    return { revision: snapshot.revision, data };
+  } catch (error) {
+    if (error?.name === 'SecurityError') throw error;
+    throw idbSnapshotError();
+  }
+};
+const idbCommit = (name, revision, data) => {
+  const value = data === null ? null : cloneSerialize({ format: 1, data }, true);
+  const status = nativeIdbCompareAndSwap(name, revision, value);
+  if (status === 'ok') return;
+  if (status === 'conflict') throw idbError('AbortError', 'another transaction changed the database first');
+  if (status === 'quota') throw idbError('QuotaExceededError', 'the IndexedDB storage limit was exceeded');
+  throw idbError('UnknownError', 'IndexedDB could not commit the transaction');
+};
 const idbConnections = new Map();
 
 class IDBRequest extends EventTarget {
@@ -270,6 +322,13 @@ const idbFire = (target, type, { bubbles = false, cancelable = false, event } = 
     return true;
   }
 };
+const idbFail = (request, error) => {
+  const state = request[kIdbRequest];
+  state.done = true;
+  state.result = undefined;
+  state.error = error;
+  idbFire(request, 'error', { bubbles: true, cancelable: true });
+};
 
 class IDBDatabase extends EventTarget {
   constructor(token, name, data) {
@@ -300,7 +359,7 @@ class IDBDatabase extends EventTarget {
       throw idbError('InvalidAccessError', 'an auto-incrementing store needs a single non-empty key path');
     }
     const store = { name, keyPath, autoIncrement, current: 1, records: [], indexes: new Map() };
-    upgrade.touch(store);
+    upgrade.touch();
     state.data.stores.set(name, store);
     return upgrade.transaction.objectStore(name);
   }
@@ -310,7 +369,7 @@ class IDBDatabase extends EventTarget {
     if (!upgrade.isActive()) throw idbError('TransactionInactiveError', 'the upgrade transaction is not active');
     const stores = this[kIdbDatabase].data.stores;
     if (!stores.has(String(name))) throw idbError('NotFoundError', 'no object store named ' + name);
-    upgrade.touch(stores.get(String(name)));
+    upgrade.touch();
     stores.delete(String(name));
   }
   transaction(storeNames, mode = 'readonly', _options) {
@@ -321,16 +380,23 @@ class IDBDatabase extends EventTarget {
     }
     const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames].map(String);
     if (names.length === 0) throw idbError('InvalidAccessError', 'a transaction needs at least one store');
+    const snapshot = idbSnapshot(state.name);
+    if (snapshot.data === null || snapshot.data.version !== state.data.version ||
+        snapshot.data.instance !== state.data.instance) {
+      this.close();
+      throw idbError('InvalidStateError', 'the database was upgraded or deleted; open a new connection');
+    }
     for (const name of names) {
-      if (!state.data.stores.has(name)) throw idbError('NotFoundError', 'no object store named ' + name);
+      if (!snapshot.data.stores.has(name)) throw idbError('NotFoundError', 'no object store named ' + name);
     }
     if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError('invalid transaction mode ' + mode);
-    return makeTransaction(this, [...new Set(names)], mode);
+    return makeTransaction(this, [...new Set(names)], mode, snapshot);
   }
   close() {
     const state = this[kIdbDatabase];
     state.closePending = true;
     state.closed = true;
+    state.upgrade?.abort(null);
     idbConnections.get(state.name)?.delete(this);
   }
 }
@@ -368,7 +434,6 @@ class IDBTransaction extends EventTarget {
   commit() {
     const state = this[kIdbTransaction];
     if (state.finished) throw idbError('InvalidStateError', 'the transaction has finished');
-    state.commitRequested = true;
   }
   abort() {
     const state = this[kIdbTransaction];
@@ -379,17 +444,18 @@ class IDBTransaction extends EventTarget {
 const kIdbTransaction = Symbol('idbTransaction');
 for (const type of IDB_EVENT_TYPES.transaction) defineHandler(IDBTransaction.prototype, type);
 
-const makeTransaction = (db, names, mode, onFinish) => {
+const makeTransaction = (db, names, mode, snapshot, onFinish) => {
   const transaction = new IDBTransaction(kIdbInternal);
-  const data = db[kIdbDatabase].data;
+  const { data, revision } = snapshot;
+  const upgradeBefore = mode === 'versionchange' ? { version: data.version, stores: new Map(data.stores) } : null;
   const queue = [];
-  const saved = new Map();
   const state = {
     db,
+    data,
     mode,
     error: null,
     finished: false,
-    commitRequested: false,
+    dirty: false,
     handles: new Map(),
     scope: () => (mode === 'versionchange' ? [...data.stores.keys()] : names),
     // Active from creation until it finishes. The specification makes it
@@ -400,15 +466,8 @@ const makeTransaction = (db, names, mode, onFinish) => {
     // last one was answered.
     isActive: () => !state.finished,
     isRunning: () => !state.finished,
-    // Before the first change to a store, what to put back on abort.
-    touch(store) {
-      if (saved.has(store)) return;
-      saved.set(store, {
-        records: store.records.slice(),
-        current: store.current,
-        indexes: new Map(store.indexes),
-        name: store.name,
-      });
+    touch() {
+      state.dirty = true;
     },
     request(source, operation) {
       if (!state.isActive()) throw idbError('TransactionInactiveError', 'the transaction is not active');
@@ -429,14 +488,9 @@ const makeTransaction = (db, names, mode, onFinish) => {
       if (state.finished) return;
       state.finished = true;
       state.error = error;
-      for (const [store, before] of saved) {
-        store.records = before.records;
-        store.current = before.current;
-        store.indexes = before.indexes;
-      }
-      if (mode === 'versionchange' && state.storesBefore) {
-        data.stores = state.storesBefore;
-        data.version = state.versionBefore;
+      if (upgradeBefore) {
+        data.version = upgradeBefore.version;
+        data.stores = upgradeBefore.stores;
       }
       for (const { request } of queue.splice(0)) {
         request[kIdbRequest].done = true;
@@ -445,7 +499,7 @@ const makeTransaction = (db, names, mode, onFinish) => {
       }
       idbTask(() => {
         idbFire(transaction, 'abort', { bubbles: true });
-        onFinish?.(false);
+        onFinish?.(false, error);
       });
     },
   };
@@ -463,6 +517,14 @@ const makeTransaction = (db, names, mode, onFinish) => {
     if (state.finished) return;
     const next = queue.shift();
     if (!next) {
+      if (mode === 'versionchange' || (mode === 'readwrite' && state.dirty)) {
+        try {
+          idbCommit(db[kIdbDatabase].name, revision, data);
+        } catch (error) {
+          state.abort(error);
+          return;
+        }
+      }
       state.finished = true;
       idbFire(transaction, 'complete');
       onFinish?.(true);
@@ -472,7 +534,6 @@ const makeTransaction = (db, names, mode, onFinish) => {
     let result;
     let error = null;
     try {
-      if (mode !== 'readonly') state.writing = true;
       result = operation();
     } catch (thrown) {
       error = thrown;
@@ -496,7 +557,7 @@ const makeTransaction = (db, names, mode, onFinish) => {
 
 const storeData = (transaction, name) => {
   const state = transaction[kIdbTransaction];
-  const store = state.db[kIdbDatabase].data.stores.get(name);
+  const store = state.data.stores.get(name);
   if (!store) throw idbError('InvalidStateError', 'the object store was deleted');
   return store;
 };
@@ -561,7 +622,7 @@ const storeWrite = (self, value, key, noOverwrite) => {
   if (store.keyPath === null && key === undefined && !store.autoIncrement) {
     throw idbError('DataError', 'a store with no key path and no key generator needs a key');
   }
-  const clone = structuredClone(value);
+  const clone = idbCloneForStorage(value);
   let explicit = key === undefined ? undefined : requireKey(key);
   if (store.keyPath !== null) {
     explicit = evaluateKeyPath(clone, store.keyPath);
@@ -573,19 +634,21 @@ const storeWrite = (self, value, key, noOverwrite) => {
     }
   }
   return state.request(self, () => {
-    state.touch(store);
     let recordKey = explicit;
+    let current = store.current;
     if (recordKey === undefined) {
-      if (store.current > 2 ** 53) throw idbError('ConstraintError', 'the key generator is exhausted');
-      recordKey = store.current++;
+      if (current > 2 ** 53) throw idbError('ConstraintError', 'the key generator is exhausted');
+      recordKey = current++;
       if (store.keyPath !== null) injectKey(clone, store.keyPath, recordKey);
-    } else if (store.autoIncrement && typeof recordKey === 'number' && recordKey >= store.current) {
-      store.current = Math.floor(recordKey) + 1;
+    } else if (store.autoIncrement && typeof recordKey === 'number' && recordKey >= current) {
+      current = Math.floor(recordKey) + 1;
     }
     const { at, found } = findRecord(store.records, recordKey);
     if (found && noOverwrite) throw idbError('ConstraintError', 'a record with this key exists');
     const record = { key: recordKey, value: clone };
     checkUnique(store, record, found);
+    state.touch();
+    store.current = current;
     if (found) store.records[at] = record;
     else store.records.splice(at, 0, record);
     return recordKey;
@@ -642,7 +705,7 @@ class IDBObjectStore {
     const range = toKeyRange(query, true);
     return storeRead(this, (store) => {
       const record = store.records.find((record) => inRange(range, record.key));
-      return record ? structuredClone(record.value) : undefined;
+      return record ? idbStructuredClone(record.value) : undefined;
     });
   }
   getKey(query) {
@@ -655,7 +718,7 @@ class IDBObjectStore {
       store.records
         .filter((record) => inRange(range, record.key))
         .slice(0, count ? count >>> 0 : undefined)
-        .map((record) => structuredClone(record.value)),
+        .map((record) => idbStructuredClone(record.value)),
     );
   }
   getAllKeys(query, count) {
@@ -678,7 +741,7 @@ class IDBObjectStore {
     const range = toKeyRange(query, true);
     const store = storeData(transaction, name);
     return state.request(this, () => {
-      state.touch(store);
+      state.touch();
       store.records = store.records.filter((record) => !inRange(range, record.key));
       return undefined;
     });
@@ -689,7 +752,7 @@ class IDBObjectStore {
     if (state.mode === 'readonly') throw idbError('ReadOnlyError', 'the transaction is read-only');
     const store = storeData(transaction, name);
     return state.request(this, () => {
-      state.touch(store);
+      state.touch();
       store.records = [];
       return undefined;
     });
@@ -721,7 +784,7 @@ class IDBObjectStore {
     const multiEntry = Boolean(options?.multiEntry);
     if (multiEntry && Array.isArray(keyPath)) throw idbError('InvalidAccessError', 'a multi-entry index needs a single key path');
     const index = { name, keyPath, unique: Boolean(options?.unique), multiEntry };
-    state.touch(store);
+    state.touch();
     store.indexes.set(name, index);
     try {
       checkUnique(store, { key: undefined, value: undefined }, false);
@@ -743,7 +806,7 @@ class IDBObjectStore {
     if (state.mode !== 'versionchange') throw idbError('InvalidStateError', 'indexes are deleted in an upgrade');
     const store = storeData(transaction, this[kIdbStore].name);
     if (!store.indexes.has(String(name))) throw idbError('NotFoundError', 'no index named ' + name);
-    state.touch(store);
+    state.touch();
     store.indexes.delete(String(name));
   }
 }
@@ -777,7 +840,7 @@ class IDBIndex {
     const range = toKeyRange(query, true);
     return indexRead(this, (entries) => {
       const entry = entries.find((entry) => inRange(range, entry.key));
-      return entry ? structuredClone(entry.value) : undefined;
+      return entry ? idbStructuredClone(entry.value) : undefined;
     });
   }
   getKey(query) {
@@ -790,7 +853,7 @@ class IDBIndex {
       entries
         .filter((entry) => inRange(range, entry.key))
         .slice(0, count ? count >>> 0 : undefined)
-        .map((entry) => structuredClone(entry.value)),
+        .map((entry) => idbStructuredClone(entry.value)),
     );
   }
   getAllKeys(query, count) {
@@ -863,7 +926,7 @@ class IDBCursor {
 class IDBCursorWithValue extends IDBCursor {
   get value() {
     const entry = this[kIdbCursor].entry;
-    return entry ? structuredClone(entry.value) : undefined;
+    return entry ? idbStructuredClone(entry.value) : undefined;
   }
 }
 const kIdbCursor = Symbol('idbCursor');
@@ -957,20 +1020,26 @@ class IDBFactory {
         throw new TypeError('the version must be a positive integer');
       }
     }
+    idbRequireStorage();
     const request = new IDBOpenDBRequest(kIdbInternal);
     idbTask(() => {
-      let data = idbDatabases.get(name);
-      const fresh = !data;
-      if (fresh) data = { version: 0, stores: new Map() };
+      let snapshot;
+      try {
+        snapshot = idbSnapshot(name);
+      } catch (error) {
+        idbFail(request, error);
+        return;
+      }
+      // The absent database's revision is different after a delete, so an
+      // older connection cannot see a new database with the same version.
+      const { revision } = snapshot;
+      const data = snapshot.data ?? { version: 0, instance: revision, stores: new Map() };
       const wanted = version === undefined ? Math.max(data.version, 1) : version;
       const requestState = request[kIdbRequest];
       if (wanted < data.version) {
-        requestState.done = true;
-        requestState.error = idbError('VersionError', 'the requested version is lower than the existing one');
-        idbFire(request, 'error', { bubbles: true, cancelable: true });
+        idbFail(request, idbError('VersionError', 'the requested version is lower than the existing one'));
         return;
       }
-      if (fresh) idbDatabases.set(name, data);
       const db = new IDBDatabase(kIdbInternal, name, data);
       if (!idbConnections.has(name)) idbConnections.set(name, new Set());
       if (wanted === data.version) {
@@ -988,22 +1057,17 @@ class IDBFactory {
         });
       }
       idbConnections.get(name).add(db);
-      const transaction = makeTransaction(db, [], 'versionchange', (committed) => {
+      const transaction = makeTransaction(db, [], 'versionchange', { data, revision }, (committed, error) => {
         db[kIdbDatabase].upgrade = null;
         request[kIdbRequest].transaction = null;
-        if (committed && !db[kIdbDatabase].closed) {
+        if (committed) {
           idbFire(request, 'success');
         } else {
-          idbConnections.get(name)?.delete(db);
-          if (fresh && !committed) idbDatabases.delete(name);
-          requestState.result = undefined;
-          requestState.error = idbError('AbortError', 'the upgrade was aborted');
-          idbFire(request, 'error', { bubbles: true, cancelable: true });
+          db.close();
+          idbFail(request, error ?? idbError('AbortError', 'the upgrade was aborted'));
         }
       });
       const tstate = transaction[kIdbTransaction];
-      tstate.storesBefore = new Map(data.stores);
-      tstate.versionBefore = oldVersion;
       data.version = wanted;
       db[kIdbDatabase].upgrade = tstate;
       requestState.done = true;
@@ -1017,17 +1081,26 @@ class IDBFactory {
   }
   deleteDatabase(name) {
     name = String(name);
+    idbRequireStorage();
     const request = new IDBOpenDBRequest(kIdbInternal);
     idbTask(() => {
-      const data = idbDatabases.get(name);
-      const oldVersion = data ? data.version : 0;
-      for (const other of idbConnections.get(name) ?? []) {
-        idbFire(other, 'versionchange', {
-          event: new IDBVersionChangeEvent('versionchange', { oldVersion, newVersion: null }),
-        });
+      let oldVersion;
+      try {
+        const { data, revision } = idbSnapshot(name);
+        oldVersion = data?.version ?? 0;
+        if (data !== null) {
+          for (const other of idbConnections.get(name) ?? []) {
+            idbFire(other, 'versionchange', {
+              event: new IDBVersionChangeEvent('versionchange', { oldVersion, newVersion: null }),
+            });
+          }
+          idbCommit(name, revision, null);
+        }
+      } catch (error) {
+        idbFail(request, error);
+        return;
       }
-      idbDatabases.delete(name);
-      idbConnections.delete(name);
+      for (const other of idbConnections.get(name) ?? []) other.close();
       request[kIdbRequest].done = true;
       request[kIdbRequest].result = undefined;
       idbFire(request, 'success', {
@@ -1037,7 +1110,17 @@ class IDBFactory {
     return request;
   }
   databases() {
-    return Promise.resolve([...idbDatabases].map(([name, data]) => ({ name, version: data.version })));
+    return Promise.resolve().then(() => {
+      const names = JSON.parse(nativeIdbNames());
+      if (names === null) throw idbStorageError();
+      if (!Array.isArray(names)) throw idbSnapshotError();
+      const databases = [];
+      for (const name of names) {
+        const { data } = idbSnapshot(name);
+        if (data !== null) databases.push({ name, version: data.version });
+      }
+      return databases;
+    });
   }
   cmp(first, second) {
     return compareKeys(requireKey(first), requireKey(second));

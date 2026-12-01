@@ -644,8 +644,8 @@ pub fn select_within(
     first: bool,
 ) -> Result<Vec<NodeId>, String> {
     let list = parse_selector_list(selector)?;
-    let form = otlyra_dom::FormState::new();
-    let states = crate::state::States::new(document, &form, crate::state::Interaction::none());
+    let states =
+        crate::state::States::new(document, document.form(), crate::state::Interaction::none());
     Ok(Matcher::new(document, &states, Some(scope)).select_under(&list, scope, first))
 }
 
@@ -661,8 +661,8 @@ pub fn matches_selector(
     selector: &str,
 ) -> Result<bool, String> {
     let list = parse_selector_list(selector)?;
-    let form = otlyra_dom::FormState::new();
-    let states = crate::state::States::new(document, &form, crate::state::Interaction::none());
+    let states =
+        crate::state::States::new(document, document.form(), crate::state::Interaction::none());
     Ok(Matcher::new(document, &states, Some(element)).matches(&list, element))
 }
 
@@ -678,8 +678,8 @@ pub fn closest(
     selector: &str,
 ) -> Result<Option<NodeId>, String> {
     let list = parse_selector_list(selector)?;
-    let form = otlyra_dom::FormState::new();
-    let states = crate::state::States::new(document, &form, crate::state::Interaction::none());
+    let states =
+        crate::state::States::new(document, document.form(), crate::state::Interaction::none());
     let mut matcher = Matcher::new(document, &states, Some(element));
     let mut current = Some(element);
     while let Some(id) = current {

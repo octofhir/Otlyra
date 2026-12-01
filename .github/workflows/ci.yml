@@ -10,6 +10,18 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  python-harness:
+    name: Python harness tests
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tools -p 'test_*.py'
+
   check:
     name: fmt, clippy, test
     runs-on: macos-15
@@ -39,6 +51,14 @@ jobs:
         with:
           name: frame
           path: frame.png
+
+      # Use the release binary built by Render a frame. This step needs no
+      # additional build, signing identity, external site, or visible desktop.
+      - name: Check local browser journeys and isolation
+        timeout-minutes: 5
+        run: |
+          python3 tools/browser-journeys.py --binary target/release/otlyra --check --windowed-parity
+          python3 tools/browser-journeys.py --binary target/release/otlyra --check --isolation-only
 
   supply-chain:
     name: deny, audit, notice

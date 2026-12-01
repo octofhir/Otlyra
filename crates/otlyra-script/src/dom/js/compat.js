@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------- CSS
 // CSS.supports (CSS Conditional §8.1) answers from the property list
 // `element.style` already answers `in` from, so the two never disagree.
-// Values are not checked: a property we know is one whose values we parse.
+// For display also check the value through the same parser as the cascade.
 const camelProperty = (name) =>
   String(name)
     .trim()
@@ -18,8 +18,10 @@ const camelProperty = (name) =>
 const KNOWN_PROPERTIES = new Set(STYLE_PROPERTIES);
 const supportsDeclaration = (property, value) => {
   property = String(property).trim();
-  if (String(value).trim() === '') return false;
+  value = String(value).trim();
+  if (value === '') return false;
   if (property.startsWith('--')) return true;
+  if (property.toLowerCase() === 'display') return nativeParseDisplay(value) != null;
   return KNOWN_PROPERTIES.has(camelProperty(property));
 };
 const supportsCondition = (condition) => {

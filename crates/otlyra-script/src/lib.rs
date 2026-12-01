@@ -45,6 +45,7 @@ pub mod capabilities;
 pub mod console;
 pub mod dom;
 pub mod host;
+pub mod indexeddb_store;
 pub mod page;
 pub mod sockets;
 pub mod storage;

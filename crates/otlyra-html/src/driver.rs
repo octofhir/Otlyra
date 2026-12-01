@@ -11,10 +11,12 @@
 //! into and is drained first; `network_input` is everything that arrived over the
 //! wire. That ordering is the whole of the splice.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Deref;
 
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{Tokenizer, TokenizerOpts};
+use html5ever::tokenizer::{TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts, create_element};
 use html5ever::{Attribute, QualName, TokenizerResult, buffer_queue::BufferQueue};
 use otlyra_dom::{Document, DomSink, NodeData, NodeId};
@@ -411,10 +413,32 @@ pub struct PageResponse {
     pub status: u16,
     /// Where it came from after redirects.
     pub url: String,
+    /// How the browser filtered the answer before handing it to the page.
+    pub kind: PageResponseKind,
     /// The response headers, in order, names lowercase.
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// The kind of filtered response exposed to a page (Fetch §2.2.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageResponseKind {
+    /// A response from the same origin or the local `data:` scheme.
+    #[default]
+    Basic,
+    /// A cross-origin response the server allowed the page to read.
+    Cors,
+}
+
+impl PageResponseKind {
+    /// The JavaScript `Response.type` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Cors => "cors",
+        }
+    }
 }
 
 /// A module source that arrived, as the network delivered it.
@@ -438,12 +462,95 @@ pub struct ModuleResponse {
 /// own point, and the caller runs it late.
 pub type ExternalSources = HashMap<String, String>;
 
+enum Checkpoint {
+    Link(NodeId),
+    Script(NodeId),
+}
+
+struct ParserTree {
+    inner: TreeBuilder<NodeId, DomSink>,
+    report_links: Cell<bool>,
+}
+
+impl Deref for ParserTree {
+    type Target = TreeBuilder<NodeId, DomSink>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl TokenSink for ParserTree {
+    type Handle = Checkpoint;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Checkpoint> {
+        let link = self.report_links.get()
+            && matches!(&token, Token::TagToken(tag) if tag.kind == TagKind::StartTag && &*tag.name == "link");
+        if link {
+            self.sink.begin_link_observation();
+        }
+        let result = self.inner.process_token(token, line);
+        if link
+            && let Some(node) = self.sink.end_link_observation()
+            && matches!(result, TokenSinkResult::Continue)
+        {
+            let document = self.sink.document();
+            // Template contents and shadow trees are not on the document
+            // walk that discovers ordinary external links.
+            if document.tree_root_of(node) == document.root() {
+                // This is html5ever's only arbitrary-handle suspension at
+                // a tag boundary. A completed start tag already entered
+                // Data, so its Script suspension leaves the state intact.
+                return TokenSinkResult::Script(Checkpoint::Link(node));
+            }
+        }
+        match result {
+            TokenSinkResult::Script(node) => TokenSinkResult::Script(Checkpoint::Script(node)),
+            TokenSinkResult::Continue => TokenSinkResult::Continue,
+            TokenSinkResult::Plaintext => TokenSinkResult::Plaintext,
+            TokenSinkResult::RawData(kind) => TokenSinkResult::RawData(kind),
+            TokenSinkResult::EncodingIndicator(label) => TokenSinkResult::EncodingIndicator(label),
+        }
+    }
+
+    fn end(&self) {
+        self.inner.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.inner
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+pub(crate) type LinkObserver<'a> = dyn FnMut(&Document, NodeId) + 'a;
+
+/// Prepare the scripting environment only once the parser needs it.
+pub type ScriptRunnerFactory = Box<dyn FnOnce() -> Box<dyn ScriptRunner>>;
+
+fn tokenizer(
+    tree_builder: TreeBuilder<NodeId, DomSink>,
+    mut opts: TokenizerOpts,
+) -> Tokenizer<ParserTree> {
+    // Its feed() discards a leading U+FEFF on every resumed queue, not only
+    // at the beginning of the document. Handle that once in the driver.
+    opts.discard_bom = false;
+    Tokenizer::new(
+        ParserTree {
+            inner: tree_builder,
+            report_links: Cell::new(false),
+        },
+        opts,
+    )
+}
+
 /// A parser fed decoded text.
 ///
 /// Bytes are decoded before they get here — see [`crate::parse`], which does
 /// encoding determination first.
 pub struct HtmlParser {
-    tokenizer: Tokenizer<TreeBuilder<NodeId, DomSink>>,
+    tokenizer: Tokenizer<ParserTree>,
+    discard_bom: bool,
     network_input: BufferQueue,
     script_input: BufferQueue,
     scripts_seen: usize,
@@ -462,6 +569,7 @@ pub struct HtmlParser {
     blocked: Option<NodeId>,
     encoding_indicator: Option<String>,
     script_runner: Option<Box<dyn ScriptRunner>>,
+    script_runner_factory: Option<ScriptRunnerFactory>,
 }
 
 impl HtmlParser {
@@ -475,7 +583,8 @@ impl HtmlParser {
         let sink = DomSink::with_document(document);
         let tree_builder = TreeBuilder::new(sink, TreeBuilderOpts::default());
         Self {
-            tokenizer: Tokenizer::new(tree_builder, TokenizerOpts::default()),
+            tokenizer: tokenizer(tree_builder, TokenizerOpts::default()),
+            discard_bom: true,
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
             scripts_seen: 0,
@@ -486,6 +595,7 @@ impl HtmlParser {
             blocked: None,
             encoding_indicator: None,
             script_runner: None,
+            script_runner_factory: None,
         }
     }
 
@@ -503,13 +613,8 @@ impl HtmlParser {
                 ..TreeBuilderOpts::default()
             },
         );
-        parser.tokenizer = Tokenizer::new(
-            tree_builder,
-            TokenizerOpts {
-                discard_bom: false,
-                ..TokenizerOpts::default()
-            },
-        );
+        parser.tokenizer = tokenizer(tree_builder, TokenizerOpts::default());
+        parser.discard_bom = false;
         parser
     }
 
@@ -564,16 +669,13 @@ impl HtmlParser {
         );
         let tokenizer_opts = TokenizerOpts {
             initial_state: Some(tree_builder.tokenizer_state_for_context_elem(true)),
-            // A fragment is a string, never a byte stream: a U+FEFF at its
-            // start is a character of it, not a byte order mark. Dropped, the
-            // `innerHTML` a page sets no longer matches the text the server
-            // sent for the same element, and React's hydration fails on it.
-            discard_bom: false,
             ..TokenizerOpts::default()
         };
 
         Self {
-            tokenizer: Tokenizer::new(tree_builder, tokenizer_opts),
+            tokenizer: tokenizer(tree_builder, tokenizer_opts),
+            // A fragment is a string: a leading U+FEFF is text, not a BOM.
+            discard_bom: false,
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
             scripts_seen: 0,
@@ -586,6 +688,7 @@ impl HtmlParser {
             // Tokenization follows a scripting-enabled browser (notably for
             // noscript), but markup APIs never execute the scripts they parse.
             script_runner: None,
+            script_runner_factory: None,
         }
     }
 
@@ -596,8 +699,17 @@ impl HtmlParser {
     /// way, at a `<script src>` whose bytes have not arrived: see
     /// [`Self::blocked_on`], which is what a caller checks afterwards.
     pub fn feed(&mut self, document: &mut Document, text: StrTendril) {
+        self.feed_observing_links(document, text, None);
+    }
+
+    pub(crate) fn feed_observing_links(
+        &mut self,
+        document: &mut Document,
+        text: StrTendril,
+        observe: Option<&mut LinkObserver<'_>>,
+    ) {
         self.network_input.push_back(text);
-        self.with_arena(document, Self::pump);
+        self.with_arena(document, |parser| parser.pump_observing_links(observe));
     }
 
     /// Lend `document` to the tree builder for one call.
@@ -676,6 +788,26 @@ impl HtmlParser {
     /// everything it did is in the document before the next token is seen —
     /// which is the whole difference between a script and a `defer`.
     pub fn supply_script(&mut self, document: &mut Document, source: &str) {
+        self.supply_script_observing_links(document, source, None);
+    }
+
+    /// Resume a parser-blocking script and report new HTML links as the parse
+    /// reaches them. The callback sees only the tree built so far.
+    pub fn supply_script_with_links(
+        &mut self,
+        document: &mut Document,
+        source: &str,
+        observe: &mut dyn FnMut(&Document, NodeId),
+    ) {
+        self.supply_script_observing_links(document, source, Some(observe));
+    }
+
+    fn supply_script_observing_links(
+        &mut self,
+        document: &mut Document,
+        source: &str,
+        observe: Option<&mut LinkObserver<'_>>,
+    ) {
         let Some(element) = self.blocked.take() else {
             return;
         };
@@ -687,7 +819,7 @@ impl HtmlParser {
                 let mut document = parser.tokenizer.sink.sink.document_mut();
                 runner.run_external(source, element, &mut document);
             }
-            parser.pump();
+            parser.pump_observing_links(observe);
         });
     }
 
@@ -715,7 +847,20 @@ impl HtmlParser {
     #[must_use]
     pub fn with_script_runner(mut self, runner: Box<dyn ScriptRunner>) -> Self {
         self.script_runner = Some(runner);
+        self.script_runner_factory = None;
         self
+    }
+
+    pub(crate) fn with_script_runner_factory(mut self, make: ScriptRunnerFactory) -> Self {
+        self.script_runner = None;
+        self.script_runner_factory = Some(make);
+        self
+    }
+
+    fn ensure_script_runner(&mut self) {
+        if let Some(make) = self.script_runner_factory.take() {
+            self.script_runner = Some(make());
+        }
     }
 
     /// Hand the parser the sources of the scripts the document links to.
@@ -795,6 +940,7 @@ impl HtmlParser {
             let mut document = self.tokenizer.sink.sink.document_mut();
             otlyra_dom::DocumentMutator::new(&mut document).mark_script_started(element);
         }
+        self.ensure_script_runner();
         if self.script_runner.is_none() {
             return;
         }
@@ -948,6 +1094,7 @@ impl HtmlParser {
         self.with_arena(document, |parser| {
             parser.pump();
             parser.tokenizer.end();
+            parser.ensure_script_runner();
             if let Some(runner) = parser.script_runner.as_mut() {
                 let more_coming = !parser.deferred_scripts.is_empty();
                 let mut document = parser.tokenizer.sink.sink.document_mut();
@@ -959,6 +1106,10 @@ impl HtmlParser {
 
     /// Run the tokenizer until both queues are empty.
     fn pump(&mut self) {
+        self.pump_observing_links(None);
+    }
+
+    fn pump_observing_links(&mut self, mut observe: Option<&mut LinkObserver<'_>>) {
         loop {
             let queue = if self.script_input.is_empty() {
                 &self.network_input
@@ -966,13 +1117,30 @@ impl HtmlParser {
                 &self.script_input
             };
 
-            match self.tokenizer.feed(queue) {
+            if self.discard_bom
+                && let Some(first) = queue.peek()
+            {
+                self.discard_bom = false;
+                if first == '\u{feff}' {
+                    queue.next();
+                }
+            }
+            self.tokenizer.sink.report_links.set(observe.is_some());
+            let outcome = self.tokenizer.feed(queue);
+            self.tokenizer.sink.report_links.set(false);
+
+            match outcome {
                 TokenizerResult::Done => {
                     if self.script_input.is_empty() && self.network_input.is_empty() {
                         return;
                     }
                 }
-                TokenizerResult::Script(element) => {
+                TokenizerResult::Script(Checkpoint::Link(link)) => {
+                    if let Some(observe) = observe.as_deref_mut() {
+                        observe(&self.tokenizer.sink.sink.document(), link);
+                    }
+                }
+                TokenizerResult::Script(Checkpoint::Script(element)) => {
                     // The tokenizer has handed us a script and stopped. With no
                     // runner attached the element stays in the tree, nothing
                     // runs, and parsing resumes — which is exactly what a

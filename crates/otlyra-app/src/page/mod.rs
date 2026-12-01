@@ -240,6 +240,8 @@ pub struct PageScene {
     caret_since: std::time::Instant,
     /// A form the reader has asked to send, waiting for whoever navigates.
     pending_submit: Option<otlyra_dom::Submission>,
+    /// Invalid controls to notify after the reader tried to submit a form.
+    pending_invalid: Vec<NodeId>,
     /// The form and submitter of a submission the reader made, which the page
     /// hears as `submit` before it is sent. None for `form.submit()`.
     submit_source: Option<(NodeId, Option<NodeId>)>,
@@ -439,6 +441,7 @@ impl PageScene {
             segment_typed: 0,
             caret_since: std::time::Instant::now(),
             pending_submit: None,
+            pending_invalid: Vec::new(),
             submit_source: None,
             pending_pick: None,
             keyboard: false,
@@ -561,6 +564,30 @@ impl PageScene {
         styler: std::rc::Rc<otlyra_css::cascade::ScriptStyler>,
     ) {
         self.script_styler = Some(styler);
+    }
+
+    /// A loading page can be displayed as soon as its blocking CSS has
+    /// arrived. The next cascade must see the new stylesheet set.
+    pub(crate) fn set_stylesheets(&mut self, sources: StyleSources) {
+        self.sources = sources;
+        self.invalidate_author_stylesheets();
+    }
+
+    pub(crate) fn invalidate_author_stylesheets(&mut self) {
+        self.styler = None;
+        self.invalidate_styles();
+    }
+
+    pub(crate) fn set_loaded_pictures(
+        &mut self,
+        images: Images,
+        sources: std::collections::HashMap<NodeId, (String, f32)>,
+    ) {
+        if !images.is_empty() {
+            self.images.borrow_mut().extend(images);
+            self.picture_sources.extend(sources);
+            self.invalidate_layout();
+        }
     }
 
     /// Note that the page was styled again, so script is handed the new
@@ -1499,7 +1526,7 @@ impl Repainted {
 /// moves them all. A conforming document puts its base before anything with an
 /// address in it (§4.2.3), where the two agree; and a link is resolved when it
 /// is followed in HTML too.
-fn document_base_url(document: &Document, url: &url::Url) -> url::Url {
+pub(crate) fn document_base_url(document: &Document, url: &url::Url) -> url::Url {
     document
         .base_element_href()
         .and_then(|href| url.join(href).ok())

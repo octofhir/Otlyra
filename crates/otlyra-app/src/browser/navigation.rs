@@ -208,8 +208,18 @@ impl Browser {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if self.world.stop(tab.id) {
+        let id = tab.id;
+        if self.world.stop(id) {
             tracing::info!(url = %tab.url, "navigation stopped");
+            // Until commit the old document can still be on screen. Do not
+            // leave its pixels under the cancelled request's address.
+            if let Some(page) = self.world.page(id) {
+                let tab = &mut self.tabs[self.active];
+                tab.url = page.url().to_string();
+                tab.title =
+                    crate::page::title_of(page.document()).unwrap_or_else(|| tab.url.clone());
+                self.sync_address();
+            }
         }
     }
 
@@ -219,6 +229,24 @@ impl Browser {
     /// without a script. An action of nothing at all means the page's own address,
     /// which is what reloads a page with its answers in the query.
     pub(super) fn follow_submission(&mut self) {
+        let invalid = self
+            .active_page_mut()
+            .map_or_else(Vec::new, PageScene::take_invalid_controls);
+        if !invalid.is_empty() {
+            let tab = self.active_id();
+            let navigation = self.tabs[self.active].navigation;
+            self.sync_world();
+            for field in invalid {
+                if self.active_id() != tab || self.tabs[self.active].navigation != navigation {
+                    break;
+                }
+                self.world
+                    .dispatch_input(tab, field, "invalid", r#"{"composed":false}"#);
+                self.apply_world_events();
+            }
+            // Canceling the event doesn't make the blocked submission valid.
+            return;
+        }
         // A form the reader sent is the page's to cancel: its `submit` comes
         // first, and what it leaves in the form is what is sent.
         if let Some(form) = self.page(self.active).and_then(PageScene::submission_form) {

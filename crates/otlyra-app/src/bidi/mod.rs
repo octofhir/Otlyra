@@ -220,6 +220,12 @@ impl Error {
     }
 }
 
+struct DownloadBehavior {
+    directory: Option<crate::downloads::AutomationDirectory>,
+    fallback: crate::downloads::DownloadPolicy,
+    default_context: Option<crate::downloads::DownloadPolicy>,
+}
+
 /// The browser, and the session a client has opened on it.
 ///
 /// Holds no page state of its own. Every answer is read out of the browser at
@@ -228,6 +234,8 @@ impl Error {
 pub struct Session {
     /// The browser being driven.
     pub browser: Browser,
+    /// Present only on the guarded socket transport for a disposable browser.
+    download_behavior: Option<DownloadBehavior>,
     /// What the client has subscribed to.
     events: Vec<String>,
     /// Whether `session.new` has been answered.
@@ -418,6 +426,7 @@ impl Session {
     ) -> Self {
         Self {
             browser,
+            download_behavior: None,
             events: Vec::new(),
             open: false,
             close_requested: false,
@@ -652,6 +661,122 @@ impl Session {
         }
     }
 
+    fn attach_download_protocol(
+        &mut self,
+        directory: Option<crate::downloads::AutomationDirectory>,
+    ) {
+        use crate::downloads::DownloadPolicy;
+        if self
+            .browser
+            .set_bidi_download_policy(DownloadPolicy::Confirm)
+        {
+            self.download_behavior = Some(DownloadBehavior {
+                directory,
+                fallback: DownloadPolicy::Confirm,
+                default_context: None,
+            });
+        }
+    }
+
+    fn reset_download_behavior(&mut self) {
+        use crate::downloads::DownloadPolicy;
+        if let Some(behavior) = &mut self.download_behavior {
+            behavior.fallback = DownloadPolicy::Confirm;
+            behavior.default_context = None;
+            self.browser
+                .set_bidi_download_policy(DownloadPolicy::Confirm);
+        }
+    }
+
+    fn set_download_behavior(&mut self, command: &Command) -> Result<Value, Error> {
+        use crate::downloads::DownloadPolicy;
+        let method = &command.method;
+        let behavior = self
+            .download_behavior
+            .as_mut()
+            .ok_or_else(|| Error::not_yet(method, "an isolated WebDriver socket session"))?;
+        if !self.open {
+            return Err(Error {
+                code: "invalid session id",
+                message: format!("{method} needs an open session"),
+            });
+        }
+        let context_override = if let Some(contexts) = command.params.get("userContexts") {
+            let contexts = contexts
+                .as_array()
+                .filter(|contexts| !contexts.is_empty())
+                .ok_or_else(|| Error::invalid("userContexts must be a nonempty array"))?;
+            for context in contexts {
+                let name = context
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("userContexts must contain strings"))?;
+                if name != "default" {
+                    return Err(Error {
+                        code: "no such user context",
+                        message: format!("unknown user context {name}"),
+                    });
+                }
+            }
+            true
+        } else {
+            false
+        };
+        let params = command
+            .params
+            .get("downloadBehavior")
+            .ok_or_else(|| Error::invalid("downloadBehavior is required"))?;
+        let policy = if params.is_null() {
+            None
+        } else {
+            match params.get("type").and_then(Value::as_str) {
+                Some("denied") => Some(DownloadPolicy::Deny),
+                Some("allowed") => {
+                    let requested = params
+                        .get("destinationFolder")
+                        .and_then(Value::as_str)
+                        .map(std::path::Path::new)
+                        .filter(|path| path.is_absolute())
+                        .ok_or_else(|| {
+                            Error::invalid("destinationFolder must be an absolute path")
+                        })?;
+                    let directory = behavior
+                        .directory
+                        .as_ref()
+                        .filter(|directory| directory.matches(requested))
+                        .ok_or_else(|| {
+                            Error::not_yet(
+                                method,
+                                "the directory authorized by OTLYRA_DOWNLOAD_DIR",
+                            )
+                        })?;
+                    Some(DownloadPolicy::Allow(directory.clone()))
+                }
+                _ => {
+                    return Err(Error::invalid(
+                        "downloadBehavior type must be allowed or denied",
+                    ));
+                }
+            }
+        };
+        if context_override {
+            behavior.default_context = policy;
+        } else {
+            behavior.fallback = policy.unwrap_or(DownloadPolicy::Confirm);
+        }
+        let policy = behavior
+            .default_context
+            .as_ref()
+            .unwrap_or(&behavior.fallback)
+            .clone();
+        if !self.browser.set_bidi_download_policy(policy) {
+            return Err(Error::not_yet(
+                method,
+                "an isolated WebDriver socket session",
+            ));
+        }
+        Ok(json!({}))
+    }
+
     /// Forget everything one connection asked for.
     ///
     /// A driver that goes away must leave a browser that loads pages. Its
@@ -677,6 +802,8 @@ impl Session {
         self.announced.clear();
         self.completed.clear();
         self.open = false;
+        self.reset_download_behavior();
+        self.download_behavior = None;
     }
 
     fn dispatch_now(&mut self, command: &Command) -> Result<Value, Error> {
@@ -693,6 +820,7 @@ impl Session {
                 },
             })),
             "session.new" => {
+                self.reset_download_behavior();
                 self.open = true;
                 Ok(json!({
                     "sessionId": "otlyra-session-1",
@@ -700,6 +828,7 @@ impl Session {
                 }))
             }
             "session.end" => {
+                self.reset_download_behavior();
                 self.open = false;
                 self.events.clear();
                 Ok(json!({}))
@@ -731,11 +860,13 @@ impl Session {
 
             // --- browser ---------------------------------------------------
             "browser.close" => {
+                self.reset_download_behavior();
                 self.open = false;
                 self.events.clear();
                 self.close_requested = true;
                 Ok(json!({}))
             }
+            "browser.setDownloadBehavior" => self.set_download_behavior(command),
             "browser.getUserContexts" => Ok(json!({
                 // One profile, and no way to make another: user contexts are
                 // separate cookie jars and storage, and there is neither yet.
@@ -4739,3 +4870,7 @@ mod tests {
         assert_eq!(base64(b""), "");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "download_tests.rs"]
+mod download_tests;

@@ -38,14 +38,22 @@ impl Snapshot {
         serial: u64,
         cache: &mut MetadataCache,
     ) -> Self {
-        let scene = if browser.window_visible {
+        let (scene, early_render) = if browser.window_visible {
             let mut scene = browser.compose_content_scene(viewport);
+            let early_render = browser
+                .early_render_token()
+                .filter(|_| scene.layers.iter().any(is_early_render_page_layer))
+                .map(|(tab, document)| EarlyRenderMarker {
+                    tab,
+                    document,
+                    serial,
+                });
             browser.update_find();
             scene
                 .layers
                 .retain(|layer| layer.id != LayerId(LAYER_CHROME));
             cache.deferred = false;
-            Some(scene)
+            (Some(scene), early_render)
         } else {
             // Loading and timers still progress, but their visual invalidations
             // remain on the page until a visible frame or geometry-bound input.
@@ -53,7 +61,7 @@ impl Snapshot {
                 browser.accessibility_dirty = true;
             }
             cache.deferred = true;
-            None
+            (None, None)
         };
         let tab = &browser.tabs[browser.active];
         let context = ContentContext {
@@ -150,6 +158,7 @@ impl Snapshot {
         }
         Self {
             scene,
+            early_render,
             full_damage: false,
             metadata: Arc::new(SnapshotMetadata {
                 serial,
@@ -176,7 +185,7 @@ impl Snapshot {
                 zoom: browser.zoom,
                 theme: browser.theme.clone(),
                 appearance: browser.window_appearance(),
-                next: browser.next_frame(),
+                next: browser.frame_request(false),
                 work: browser.work_counters(),
                 document: Arc::clone(&cache.document),
                 described: Arc::clone(&cache.described),
@@ -257,6 +266,7 @@ pub(super) fn content_loop(
     clipboard_state: Rc<RefCell<ClipboardState>>,
     mut viewport: Viewport,
     mut queued: VecDeque<Command>,
+    native_surface: bool,
 ) {
     let mut serial = 0;
     let mut cache = MetadataCache {
@@ -393,7 +403,13 @@ pub(super) fn content_loop(
                 }
                 Command::Shutdown => break 'content,
                 Command::Visibility(visible) => {
+                    browser.set_early_render_allowed(native_surface && visible);
                     browser.on_event(PlatformEvent::VisibilityChanged(visible));
+                }
+                Command::EarlyRenderPresented { tab, document } => {
+                    if native_surface {
+                        browser.ack_early_render(tab, document);
+                    }
                 }
                 Command::Wake => {
                     mailbox.lock().unwrap().wake_pending = false;

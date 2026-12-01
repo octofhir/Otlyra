@@ -35,6 +35,32 @@ pub struct AttrRecord {
     local_name: String,
 }
 
+/// One snapshot of the form control's validity flags for the JavaScript wrapper.
+#[derive(Debug, IntoJs)]
+pub struct ControlValidity {
+    #[js(name = "valueMissing")]
+    value_missing: bool,
+    #[js(name = "typeMismatch")]
+    type_mismatch: bool,
+    #[js(name = "patternMismatch")]
+    pattern_mismatch: bool,
+    #[js(name = "tooLong")]
+    too_long: bool,
+    #[js(name = "tooShort")]
+    too_short: bool,
+    #[js(name = "rangeUnderflow")]
+    range_underflow: bool,
+    #[js(name = "rangeOverflow")]
+    range_overflow: bool,
+    #[js(name = "stepMismatch")]
+    step_mismatch: bool,
+    #[js(name = "badInput")]
+    bad_input: bool,
+    #[js(name = "customError")]
+    custom_error: bool,
+    valid: bool,
+}
+
 /// An element's `tagName`: its qualified name, uppercased for an HTML element
 /// (DOM §4.9 "HTML-uppercased qualified name").
 pub(crate) fn tag_name(element: &ElementData) -> String {
@@ -94,6 +120,36 @@ impl ElementRef {
     #[getter(name = "localName")]
     fn js_local_name(&self) -> Result<String, JsError> {
         self.read_element(|element| element.name.local.to_string())
+    }
+
+    /// What the cascade recognizes as a single display value.
+    #[static_method(name = "__otlyraParseDisplay", length = 1)]
+    fn js_parse_display(value: String) -> Option<String> {
+        otlyra_css::cssom::canonical_display(&value)
+    }
+
+    /// The inline declaration as specified, not a resolved style.
+    #[method(name = "__otlyraInlineDisplay")]
+    fn js_inline_display(&self) -> Result<Option<Vec<String>>, JsError> {
+        self.read_element(|element| {
+            let (value, important) = otlyra_css::cssom::inline_display(element.attr("style")?)?;
+            Some(vec![
+                value,
+                if important { "important" } else { "" }.to_owned(),
+            ])
+        })
+    }
+
+    /// The style attribute with just its display declaration rewritten.
+    #[method(name = "__otlyraEditDisplay", length = 2)]
+    fn js_edit_display(&self, value: String, important: bool) -> Result<Option<String>, JsError> {
+        self.read_element(|element| {
+            otlyra_css::cssom::replace_inline_display(
+                element.attr("style").unwrap_or(""),
+                &value,
+                important,
+            )
+        })
     }
 
     #[getter(name = "namespaceURI")]
@@ -409,7 +465,7 @@ impl ElementRef {
     fn js_set_control_value(&self, value: String) -> Result<(), JsError> {
         let id = self.node.id;
         with_document_mut(self.node.doc, |document| {
-            document.form_mut().set_value(id, value);
+            document.form_mut().set_script_value(id, value);
         })
     }
 
@@ -436,6 +492,67 @@ impl ElementRef {
                 }
             }
             document.form_mut().set_checkedness(id, checked);
+        })
+    }
+
+    /// Validity flags, read from the same state as form submission and CSS.
+    #[method(name = "__otlyraControlValidity")]
+    fn js_control_validity(&self) -> Result<ControlValidity, JsError> {
+        with_document(self.node.doc, |document| {
+            let validity = otlyra_dom::form::validity(document, document.form(), self.node.id);
+            ControlValidity {
+                value_missing: validity.value_missing,
+                type_mismatch: validity.type_mismatch,
+                pattern_mismatch: false,
+                too_long: validity.too_long,
+                too_short: validity.too_short,
+                range_underflow: validity.range_underflow,
+                range_overflow: validity.range_overflow,
+                step_mismatch: validity.step_mismatch,
+                bad_input: validity.bad_input,
+                custom_error: validity.custom_error,
+                valid: !validity.is_invalid(),
+            }
+        })
+    }
+
+    #[method(name = "__otlyraWillValidate")]
+    fn js_will_validate(&self) -> Result<bool, JsError> {
+        with_document(self.node.doc, |document| {
+            otlyra_dom::form::is_validated(document, self.node.id)
+        })
+    }
+
+    #[method(name = "__otlyraValidationMessage")]
+    fn js_validation_message(&self) -> Result<String, JsError> {
+        with_document(self.node.doc, |document| {
+            otlyra_dom::form::validation_message(document, document.form(), self.node.id).to_owned()
+        })
+    }
+
+    #[method(name = "__otlyraSetCustomValidity", length = 1)]
+    fn js_set_custom_validity(&self, message: String) -> Result<(), JsError> {
+        with_document_mut(self.node.doc, |document| {
+            document.form_mut().set_custom_error(self.node.id, message);
+        })
+    }
+
+    #[method(name = "__otlyraInvalidControls")]
+    fn js_invalid_controls(&self) -> Result<Vec<JsNode>, JsError> {
+        let NodeRef { doc, id } = self.node;
+        with_document(doc, |document| {
+            otlyra_dom::form::invalid_controls(document, document.form(), id)
+                .into_iter()
+                .map(|id| JsNode::new(doc, id))
+                .collect()
+        })
+    }
+
+    /// Mark a problem as reported without changing the value.
+    #[method(name = "__otlyraReportInvalid")]
+    fn js_report_invalid(&self) -> Result<(), JsError> {
+        with_document_mut(self.node.doc, |document| {
+            document.form_mut().note_interaction(self.node.id);
         })
     }
 

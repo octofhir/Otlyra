@@ -234,7 +234,9 @@ fn a_parser_waiting_for_a_script_receives_visibility_changes_before_resuming() {
         assert!(browser.fulfil_request(request, response(URL, &html)));
         browser.wait_for_load(Duration::from_secs(5));
         let tab = browser.active_id();
-        assert_eq!(browser.readiness(0), Readiness::Interactive);
+        // The partial tree exists, but a stalled parser has not reached
+        // DOMContentLoaded yet.
+        assert_eq!(browser.readiness(0), Readiness::Started);
         assert_eq!(attr(&browser, tab, "initial"), "visible");
         browser.new_tab();
         assert_eq!(attr(&browser, tab, "visibility"), "hidden");

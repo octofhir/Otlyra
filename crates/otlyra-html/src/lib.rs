@@ -28,7 +28,7 @@ pub mod prescan;
 
 pub use driver::{
     ExternalSources, HistoryMove, HtmlParser, ModuleResponse, Navigation, PageRequest,
-    PageResponse, ScriptRunner, UrlChange, is_javascript_mime,
+    PageResponse, PageResponseKind, ScriptRunner, UrlChange, is_javascript_mime,
 };
 pub use encoding::{DEFAULT_ENCODING, EncodingDecision, EncodingSource, determine};
 pub use prescan::{prescan, prescan_module_scripts, prescan_scripts};
@@ -250,6 +250,58 @@ pub fn start_parse(
     runner: Option<Box<dyn ScriptRunner>>,
     sources: ExternalSources,
 ) -> StartedParse {
+    start_parse_observing_links(bytes, transport_charset, runner, None, sources, None)
+}
+
+/// Begin parsing and report HTML links attached to the ordinary document tree.
+/// Each callback runs after the tag enters the tree and before the next token
+/// or script. It sees parser state at that point, not the finished document.
+/// It reports `<link>` elements, not whether their attributes ask for a sheet
+/// or whether an embedder should fetch them.
+pub fn start_parse_with_links(
+    bytes: &[u8],
+    transport_charset: Option<&str>,
+    runner: Option<Box<dyn ScriptRunner>>,
+    sources: ExternalSources,
+    observe: &mut dyn FnMut(&Document, NodeId),
+) -> StartedParse {
+    start_parse_observing_links(
+        bytes,
+        transport_charset,
+        runner,
+        None,
+        sources,
+        Some(observe),
+    )
+}
+
+/// Discover links before setting up the scripting environment. Set it up at
+/// the first script point or at EOF, preserving a runner even on scriptless pages.
+pub fn start_parse_with_lazy_runner(
+    bytes: &[u8],
+    transport_charset: Option<&str>,
+    make_runner: driver::ScriptRunnerFactory,
+    sources: ExternalSources,
+    observe: Option<&mut dyn FnMut(&Document, NodeId)>,
+) -> StartedParse {
+    start_parse_observing_links(
+        bytes,
+        transport_charset,
+        None,
+        Some(make_runner),
+        sources,
+        observe,
+    )
+}
+
+fn start_parse_observing_links(
+    bytes: &[u8],
+    transport_charset: Option<&str>,
+    runner: Option<Box<dyn ScriptRunner>>,
+    factory: Option<driver::ScriptRunnerFactory>,
+    sources: ExternalSources,
+    observe: Option<&mut driver::LinkObserver<'_>>,
+) -> StartedParse {
     let span = tracing::info_span!("start_parse", bytes = bytes.len());
     let _entered = span.enter();
 
@@ -258,9 +310,11 @@ pub fn start_parse(
     let mut parser = HtmlParser::new().with_external_sources(sources);
     if let Some(runner) = runner {
         parser = parser.with_script_runner(runner);
+    } else if let Some(factory) = factory {
+        parser = parser.with_script_runner_factory(factory);
     }
     let mut document = Document::new();
-    parser.feed(&mut document, text.as_ref().into());
+    parser.feed_observing_links(&mut document, text.as_ref().into(), observe);
     StartedParse {
         document,
         parser,

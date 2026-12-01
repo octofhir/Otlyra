@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Frame form</title>
+<style>
+  body { margin: 0; }
+  input { box-sizing: border-box; width: 100%; height: 84px; }
+</style>
+<input id="frame-name" aria-label="Name in the frame">
+<script>
+  const field = document.querySelector("#frame-name");
+  field.addEventListener("input", () => {
+    if (field.value === "frame") fetch("frame-event.json?input=frame");
+  });
+  fetch("frame-event.json?ready=1");
+</script>

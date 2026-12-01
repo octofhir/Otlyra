@@ -26,56 +26,8 @@ impl Painter for Browser {
         self.pump();
     }
 
-    /// Continue only visible animation — but a loading background tab *is*
-    /// visible: its mark in the strip turns. Everything else about a background
-    /// tab wakes the loop when its model changes rather than driving the window
-    /// at display pace.
     fn next_frame(&self) -> FrameRequest {
-        if !self.window_visible {
-            // Timers still have work to do, but loading marks and carets have
-            // no display to animate. The content owner waits on this deadline.
-            return self
-                .next_timer_deadline()
-                .map_or(FrameRequest::None, FrameRequest::At);
-        }
-        let Some(tab) = self.tabs.get(self.active) else {
-            return FrameRequest::None;
-        };
-        if self.world.any_loading() {
-            return FrameRequest::Vsync;
-        }
-        // A page mid-animation asks for the next frame at display pace, which
-        // is what `requestAnimationFrame` is.
-        if self.world.frames_pending(tab.id) {
-            return FrameRequest::Vsync;
-        }
-        // The caret's next half-second and the pause before a control is named:
-        // whichever comes first, because one wake serves both and a loop told
-        // about the later one would sleep through the earlier.
-        let caret = self
-            .world
-            .page(tab.id)
-            .and_then(crate::page::PageScene::next_caret_frame);
-        let tooltip = self.ui.next_tooltip_frame();
-        // And whatever any page put on the clock: a timer is a reason to wake
-        // exactly as an animation is, and a browser that only woke for its own
-        // interface would run a page's `setTimeout` the next time the reader
-        // happened to move the pointer.
-        // And the end of a resize, when a page left as it was laid out is laid
-        // out for the size the window came to.
-        match [
-            caret,
-            tooltip,
-            self.next_timer_deadline(),
-            self.resizing_until,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        {
-            Some(at) => FrameRequest::At(at),
-            None => FrameRequest::None,
-        }
+        self.frame_request(true)
     }
 
     fn work_counters(&self) -> PainterWork {
@@ -160,6 +112,14 @@ impl Painter for Browser {
     fn on_event(&mut self, event: PlatformEvent) {
         // A focus script moved since the last event is heard first.
         self.sync_page_focus();
+        let frame_before = self.keyboard_frame_id();
+        let refresh_frame = matches!(
+            event,
+            PlatformEvent::PointerPressed { .. }
+                | PlatformEvent::PointerReleased
+                | PlatformEvent::TextInput(_)
+                | PlatformEvent::KeyPressed { .. }
+        );
         let scroll_before = self.page_scroll();
         self.on_platform_event(event);
         self.page_scrolled(scroll_before);
@@ -168,6 +128,15 @@ impl Painter for Browser {
         }
         // Whatever the event did to the page's focus, the page hears.
         self.sync_page_focus();
+        if refresh_frame {
+            let frame_after = self.keyboard_frame_id();
+            for frame in frame_before
+                .into_iter()
+                .chain(frame_after.filter(|id| Some(*id) != frame_before))
+            {
+                self.world.draw_frame_after_input(frame);
+            }
+        }
     }
     fn accessibility(&mut self) -> Option<otlyra_platform::accesskit::TreeUpdate> {
         if !self.accessibility_dirty {
@@ -305,6 +274,77 @@ impl Painter for Browser {
 }
 
 impl Browser {
+    pub(super) fn set_early_render_allowed(&mut self, allowed: bool) {
+        self.world.set_early_render_allowed(allowed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_early_render_timeout(&mut self, timeout: std::time::Duration) {
+        self.world.set_early_render_timeout(timeout);
+    }
+
+    pub(super) fn early_render_token(&self) -> Option<(super::TabId, u64)> {
+        self.early_render_token
+    }
+
+    pub(super) fn ack_early_render(&mut self, tab: super::TabId, document: u64) {
+        self.world.ack_early_render(tab, document);
+    }
+
+    /// The native window animates its own indicators; only content work
+    /// should request a frame from the owner while a fetch is outstanding.
+    pub(super) fn frame_request(&self, animate_chrome: bool) -> FrameRequest {
+        if !self.window_visible {
+            // Timers still have work to do, but loading marks and carets have
+            // no display to animate. The content owner waits on this deadline.
+            return self
+                .next_timer_deadline()
+                .map_or(FrameRequest::None, FrameRequest::At);
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return FrameRequest::None;
+        };
+        if animate_chrome && self.world.any_loading() {
+            return FrameRequest::Vsync;
+        }
+        // A page mid-animation asks for the next frame at display pace, which
+        // is what `requestAnimationFrame` is.
+        let render_deadline = self.world.early_render_deadline();
+        if render_deadline.is_none() && self.world.frames_pending(tab.id) {
+            return FrameRequest::Vsync;
+        }
+        // The caret's next half-second and the pause before a control is named:
+        // whichever comes first, because one wake serves both and a loop told
+        // about the later one would sleep through the earlier.
+        let caret = self
+            .world
+            .page(tab.id)
+            .and_then(crate::page::PageScene::next_caret_frame);
+        let tooltip = animate_chrome
+            .then(|| self.ui.next_tooltip_frame())
+            .flatten();
+        // And whatever any page put on the clock: a timer is a reason to wake
+        // exactly as an animation is, and a browser that only woke for its own
+        // interface would run a page's `setTimeout` the next time the reader
+        // happened to move the pointer.
+        // And the end of a resize, when a page left as it was laid out is laid
+        // out for the size the window came to.
+        match [
+            caret,
+            tooltip,
+            self.next_timer_deadline(),
+            render_deadline,
+            self.resizing_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            Some(at) => FrameRequest::At(at),
+            None => FrameRequest::None,
+        }
+    }
+
     /// The retained scene, including page-only windows, for the content owner
     /// and the command-line display-list dump.
     pub fn compose_scene(&mut self, viewport: Viewport) -> Scene {
@@ -595,6 +635,7 @@ impl Browser {
                             height.max(0.0) as f32,
                         )
                     {
+                        self.clear_frame_keyboard();
                         return;
                     }
                 }
@@ -643,6 +684,9 @@ impl Browser {
                         }
                         _ => {}
                     }
+                }
+                if surface == SURFACE_PAGE && self.frame_pointer_pressed(clicks) {
+                    return;
                 }
                 // The page hears the press before the browser acts on it, and a
                 // page that cancels it is neither focused nor selected in. A link
@@ -722,6 +766,9 @@ impl Browser {
 
             PlatformEvent::PointerReleased => {
                 self.selecting = false;
+                if self.frame_pointer_released() {
+                    return;
+                }
                 let (x, y) = self.in_page(self.pointer.0, self.pointer.1);
                 // The page's mouseup and click come before the control's own
                 // activation, which a cancelled click withholds.
@@ -883,6 +930,7 @@ impl Browser {
                             _ => {}
                         }
                     }
+                    let embedded = self.frame_owns_keyboard();
                     // Walking the document with Tab, before anything else reads the
                     // key: it is never a character, and it is what a reader without
                     // a pointer moves through a page with.
@@ -892,9 +940,12 @@ impl Browser {
                         && self.tabs[self.active].system.is_none()
                     {
                         let forward = !modifiers.shift;
-                        let walked = self
-                            .active_page_mut()
-                            .is_some_and(|page| page.focus_step(forward));
+                        // Embedded traversal has no frame-aware focus order yet.
+                        // Let the reader leave without falling into the parent's fields.
+                        let walked = !embedded
+                            && self
+                                .active_page_mut()
+                                .is_some_and(|page| page.focus_step(forward));
                         if walked {
                             self.accessibility_dirty = true;
                             break 'key;
@@ -910,7 +961,8 @@ impl Browser {
                     // Return on a link the keyboard reached follows it, which is
                     // the same navigation a click on it is — one route, so the two
                     // cannot come to disagree about what following a link means.
-                    if key == Key::Enter
+                    if !embedded
+                        && key == Key::Enter
                         && !modifiers.is_accelerator()
                         && self.keyboard_surface == SURFACE_PAGE
                         && self.tabs[self.active].system.is_none()
@@ -936,7 +988,8 @@ impl Browser {
                     // Copying what is selected on the page, before the interface reads
                     // the key: the address bar takes ⌘C for its own text only while it
                     // holds the caret, and the page's selection is the one on screen.
-                    if key == Key::Character('c')
+                    if !embedded
+                        && key == Key::Character('c')
                         && modifiers.command
                         && self.keyboard_surface == SURFACE_PAGE
                         && self.copy_selection()
@@ -950,7 +1003,8 @@ impl Browser {
                     // too, and there is one keyboard between them.
                     // Return in a field sends the form it is in, which is why a search
                     // box with nothing but a field in it works at all.
-                    if key == Key::Enter
+                    if !embedded
+                        && key == Key::Enter
                         && self.keyboard_surface == SURFACE_PAGE
                         && self.tabs[self.active].system.is_none()
                         && self
@@ -969,7 +1023,8 @@ impl Browser {
                     {
                         break 'key;
                     }
-                    if self.keyboard_surface == SURFACE_PAGE
+                    if !embedded
+                        && self.keyboard_surface == SURFACE_PAGE
                         && self.tabs[self.active].system.is_none()
                         && self.page_selection_key(key, modifiers)
                     {
@@ -1009,10 +1064,13 @@ impl Browser {
                         if chrome {
                             self.activate_surface(SURFACE_CHROME);
                         }
-                        if none && self.keyboard_surface == SURFACE_PAGE {
+                        if none
+                            && self.keyboard_surface == SURFACE_PAGE
+                            && !self.frame_owns_keyboard()
+                        {
                             self.scroll_by_key(key);
                         }
-                    } else if self.keyboard_surface == SURFACE_PAGE {
+                    } else if self.keyboard_surface == SURFACE_PAGE && !self.frame_owns_keyboard() {
                         self.scroll_by_key(key);
                     }
                 }
@@ -1031,7 +1089,7 @@ impl Browser {
                             self.flush_keyup();
                         } else if self.tabs[self.active].system.is_none() {
                             let before = self.page_field_value();
-                            if let Some(page) = self.active_page_mut() {
+                            if let Some(page) = self.keyboard_page_mut() {
                                 let _ = page.typed(&character.to_string());
                             }
                             self.after_page_text(character, before);

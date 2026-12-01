@@ -14,6 +14,8 @@
 use std::net::{SocketAddr, TcpListener};
 
 use serde_json::Value;
+use tungstenite::handshake::server::{ErrorResponse, Request};
+use tungstenite::http::{StatusCode, header};
 
 use super::{Command, Session, success};
 
@@ -21,6 +23,7 @@ use super::{Command, Session, success};
 pub struct Server {
     listener: TcpListener,
     address: SocketAddr,
+    download_directory: Option<crate::downloads::AutomationDirectory>,
 }
 
 /// Start listening on `port` of the loopback.
@@ -35,7 +38,11 @@ pub struct Server {
 pub fn listen(port: u16) -> std::io::Result<Server> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     let address = listener.local_addr()?;
-    Ok(Server { listener, address })
+    Ok(Server {
+        listener,
+        address,
+        download_directory: crate::downloads::AutomationDirectory::from_environment(),
+    })
 }
 
 impl Server {
@@ -62,13 +69,23 @@ impl Server {
         // arrive behind the next command — which is not an event, it is an
         // answer with a delay.
         stream.set_read_timeout(Some(POLL))?;
-        let mut socket = match tungstenite::accept(stream) {
+        let mut socket = match tungstenite::accept_hdr(stream, |request: &Request, response| {
+            if let Some(status) = refused_upgrade(request) {
+                let mut error = ErrorResponse::new(None);
+                *error.status_mut() = status;
+                Err(error)
+            } else {
+                Ok(response)
+            }
+        }) {
             Ok(socket) => socket,
             Err(error) => {
-                tracing::warn!(%error, "a connection was not a WebSocket");
+                tracing::warn!(%error, "a WebSocket upgrade was rejected");
                 return Ok(());
             }
         };
+
+        session.attach_download_protocol(self.download_directory.clone());
 
         loop {
             let message = match socket.read() {
@@ -146,8 +163,23 @@ impl Server {
         // nobody left to answer it, so every address it matches would be held
         // forever — including for the client that connects next.
         session.disconnected();
+        if session.close_requested() {
+            session.browser.finish_bidi_downloads();
+        }
         tracing::info!(%peer, "the driver went away");
         Ok(())
+    }
+}
+
+/// Loopback is a transport restriction, not permission for web pages. Only
+/// native driver clients without an Origin header may use this endpoint.
+fn refused_upgrade(request: &Request) -> Option<StatusCode> {
+    if request.headers().contains_key(header::ORIGIN) {
+        Some(StatusCode::FORBIDDEN)
+    } else if request.uri().path_and_query().map(|target| target.as_str()) != Some("/session") {
+        Some(StatusCode::NOT_FOUND)
+    } else {
+        None
     }
 }
 
@@ -266,5 +298,23 @@ mod tests {
         assert!(server.url().starts_with("ws://127.0.0.1:"));
         // The loopback and nothing else: this endpoint drives a browser.
         assert!(server.address().ip().is_loopback());
+    }
+
+    #[test]
+    fn only_a_native_client_at_the_session_endpoint_can_upgrade() {
+        let native = Request::builder().uri("/session").body(()).unwrap();
+        assert_eq!(refused_upgrade(&native), None);
+        for origin in ["https://fixture.test", "http://127.0.0.1:8080", "null", ""] {
+            let browser = Request::builder()
+                .uri("/session")
+                .header(header::ORIGIN, origin)
+                .body(())
+                .unwrap();
+            assert_eq!(refused_upgrade(&browser), Some(StatusCode::FORBIDDEN));
+        }
+        for path in ["/", "/session?anything", "/session/other"] {
+            let unknown = Request::builder().uri(path).body(()).unwrap();
+            assert_eq!(refused_upgrade(&unknown), Some(StatusCode::NOT_FOUND));
+        }
     }
 }

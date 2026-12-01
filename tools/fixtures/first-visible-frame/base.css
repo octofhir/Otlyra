@@ -1,0 +1,8 @@
+@import url("marker.css");
+
+body {
+    margin: 24px;
+    color: #141414;
+    background: #f7f7f7;
+    font: 16px system-ui, sans-serif;
+}

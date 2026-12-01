@@ -30,6 +30,11 @@ if [ "$(basename "$binary")" = "otlyra" ]; then
       echo 'otlyra: no signing identity available; install an Apple signing identity or run `just sign`' >&2
     fi
   fi
+elif [[ "$binary" == */deps/* ]]; then
+  # Rust's test harness starts new threads on this stack. Give Otter's debug
+  # bootstrap the same room as the browser's content owner without weakening
+  # its native stack guard or changing the browser's launch environment.
+  export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 fi
 
 exec "$binary" "$@"

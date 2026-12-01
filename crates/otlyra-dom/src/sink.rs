@@ -46,6 +46,8 @@ impl html5ever::interface::ElemName for OwnedName {
 pub struct DomSink {
     document: RefCell<Document>,
     parse_errors: Cell<usize>,
+    observing_link: Cell<bool>,
+    created_link: Cell<Option<NodeId>>,
 }
 
 impl DomSink {
@@ -59,7 +61,21 @@ impl DomSink {
         Self {
             document: RefCell::new(document),
             parse_errors: Cell::new(0),
+            observing_link: Cell::new(false),
+            created_link: Cell::new(None),
         }
+    }
+
+    /// Record any HTML link allocated while processing the next token.
+    pub fn begin_link_observation(&self) {
+        self.created_link.set(None);
+        self.observing_link.set(true);
+    }
+
+    /// Stop recording and return the link handle, if the tree builder made one.
+    pub fn end_link_observation(&self) -> Option<NodeId> {
+        self.observing_link.set(false);
+        self.created_link.take()
     }
 
     /// Put an arena in for the parser to work on, taking out whatever was there.
@@ -188,7 +204,9 @@ impl TreeSink for DomSink {
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
-        self.mutate(|dom| {
+        let link =
+            self.observing_link.get() && name.ns == html5ever::ns!(html) && &*name.local == "link";
+        let node = self.mutate(|dom| {
             let template_contents = flags.template.then(|| dom.create(NodeData::Document));
             dom.create_element(
                 name,
@@ -196,7 +214,11 @@ impl TreeSink for DomSink {
                 template_contents,
                 flags.mathml_annotation_xml_integration_point,
             )
-        })
+        });
+        if link {
+            self.created_link.set(Some(node));
+        }
+        node
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {

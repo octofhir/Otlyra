@@ -23,18 +23,62 @@ defineGlobal('__otlyraFetchSettle', function __otlyraFetchSettle(id) {
     waiting.fail(parts[1] || 'network error');
     return;
   }
-  const count = Number(parts[3]);
+  const count = Number(parts[4]);
   const headers = [];
   for (let index = 0; index < count; index++) {
-    headers.push([parts[4 + index * 2], parts[5 + index * 2]]);
+    headers.push([parts[5 + index * 2], parts[6 + index * 2]]);
   }
+  const end = 5 + count * 2;
   waiting.succeed({
     status: Number(parts[1]),
     url: parts[2],
+    type: parts[3],
     headers,
-    body: parts[4 + count * 2],
+    binary: parts[end] === 'bytes',
+    body: parts[end + 1],
   });
 });
+
+// Preserve network bytes in Blob and ArrayBuffer instead of round-tripping
+// invalid UTF-8 through replacement characters.
+const responseBytes = (answer) => {
+  if (!answer.binary) return new TextEncoder().encode(answer.body);
+  const bytes = new Uint8Array(answer.body.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = answer.body.charCodeAt(i);
+  return bytes;
+};
+const responseText = (answer) =>
+  answer.binary ? new TextDecoder().decode(responseBytes(answer)) : answer.body;
+
+// Keep network metadata off ordinary, script-created Responses. The native
+// clone copies the body; preserve the browser's filter and header guard too.
+const fetchedResponses = new WeakMap();
+const immutableResponseHeaders = new WeakSet();
+const tagFetchedResponse = (response, info) => {
+  fetchedResponses.set(response, info);
+  immutableResponseHeaders.add(response.headers);
+  return response;
+};
+for (const name of ['type', 'url', 'redirected']) {
+  const nativeGet = Object.getOwnPropertyDescriptor(Response.prototype, name).get;
+  accessor(Response.prototype, name, function () {
+    const info = fetchedResponses.get(this);
+    return info ? info[name] : nativeGet.call(this);
+  });
+}
+const nativeResponseClone = Response.prototype.clone;
+method(Response.prototype, 'clone', function clone() {
+  const copy = nativeResponseClone.call(this);
+  const info = fetchedResponses.get(this);
+  return info ? tagFetchedResponse(copy, info) : copy;
+});
+for (const name of ['append', 'delete', 'set']) {
+  const nativeMethod = Headers.prototype[name];
+  method(Headers.prototype, name, function (...args) {
+    if (immutableResponseHeaders.has(this)) throw new TypeError('Response headers are immutable');
+    return nativeMethod.apply(this, args);
+  });
+}
 
 const STATUS_TEXT = {
   200: 'OK',
@@ -155,10 +199,9 @@ defineGlobal('fetch', function fetch(input, init = {}) {
       status: 200,
       headers: blob.type ? { 'content-type': blob.type } : {},
     });
-    try {
-      Object.defineProperty(response, 'url', { value: address.split('#')[0], configurable: true });
-    } catch (_) {}
-    return Promise.resolve(response);
+    return Promise.resolve(tagFetchedResponse(response, {
+      type: 'basic', url: address.split('#')[0], redirected: false,
+    }));
   }
   return new Promise((resolve, reject) => {
     let url;
@@ -191,7 +234,7 @@ defineGlobal('fetch', function fetch(input, init = {}) {
         const nullBody = [101, 204, 205, 304].includes(answer.status) || method === 'HEAD';
         let response;
         try {
-          response = new Response(nullBody ? null : answer.body, {
+          response = new Response(nullBody ? null : responseBytes(answer), {
             status: answer.status,
             statusText: STATUS_TEXT[answer.status] || '',
             headers: answer.headers,
@@ -200,15 +243,9 @@ defineGlobal('fetch', function fetch(input, init = {}) {
           reject(new TypeError('Failed to fetch: ' + error.message));
           return;
         }
-        for (const [name, value] of [
-          ['url', answer.url],
-          ['redirected', answer.url !== url],
-        ]) {
-          try {
-            Object.defineProperty(response, name, { value, configurable: true });
-          } catch (_) {}
-        }
-        resolve(response);
+        resolve(tagFetchedResponse(response, {
+          type: answer.type, url: answer.url, redirected: answer.url !== url,
+        }));
       },
       fail() {
         reject(new TypeError('Failed to fetch'));
@@ -287,6 +324,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       responseUrl: '',
       responseHeaders: [],
       text: '',
+      bytes: new Uint8Array(),
       timer: undefined,
     };
     this.onreadystatechange = null;
@@ -330,9 +368,9 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
           return null;
         }
       case 'arraybuffer':
-        return new TextEncoder().encode(xhr.text).buffer;
+        return xhr.bytes.buffer;
       case 'blob':
-        return typeof Blob === 'function' ? new Blob([xhr.text]) : null;
+        return new Blob([xhr.bytes], { type: this.getResponseHeader('content-type') || '' });
       default:
         return null;
     }
@@ -357,6 +395,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     xhr.responseUrl = '';
     xhr.responseHeaders = [];
     xhr.text = '';
+    xhr.bytes = new Uint8Array();
     this.#changeState(1);
   }
 
@@ -388,9 +427,10 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
         xhr.responseUrl = answer.url;
         xhr.responseHeaders = answer.headers;
         this.#changeState(2);
-        xhr.text = answer.body;
+        xhr.bytes = responseBytes(answer);
+        xhr.text = new TextDecoder().decode(xhr.bytes);
         this.#changeState(3);
-        const size = xhr.text.length;
+        const size = xhr.bytes.byteLength;
         fireXhr(this, progressEvent('progress', size, size));
         this.#changeState(4);
         fireXhr(this, progressEvent('load', size, size));
@@ -408,6 +448,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const xhr = this[kXhr];
     xhr.status = 0;
     xhr.text = '';
+    xhr.bytes = new Uint8Array();
     xhr.responseHeaders = [];
     this.#changeState(4);
     fireXhr(this, progressEvent(type, 0, 0));
@@ -549,7 +590,7 @@ const prepareInsertedScript = (script) => {
         fireScriptEvent(script, 'error');
         return;
       }
-      runClassicScript(script, response.body, response.url || url);
+      runClassicScript(script, responseText(response), response.url || url);
       fireScriptEvent(script, 'load');
     },
     fail() {
