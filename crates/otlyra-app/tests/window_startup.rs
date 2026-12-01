@@ -86,7 +86,15 @@ mod macos {
             assert_eq!(value["schema"], 2);
             if web {
                 let scale = value["scale_factor"].as_f64().unwrap();
-                let width = (value["physical_width"].as_f64().unwrap() / scale).floor();
+                let physical_width = value["physical_width"].as_f64().unwrap();
+                let logical_width = physical_width / scale;
+                let sidebar = if logical_width >= 608.0 {
+                    248.0
+                } else {
+                    52.0_f64.min((logical_width - 1.0).max(0.0))
+                };
+                let sidebar_pixels = (sidebar * scale).round().min(physical_width - 1.0);
+                let width = ((physical_width - sidebar_pixels) / scale).floor();
                 let height = (value["physical_height"].as_f64().unwrap() / scale
                     - otlyra_app::ui::UI_HEIGHT)
                     .floor();

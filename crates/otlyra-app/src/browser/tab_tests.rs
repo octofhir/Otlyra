@@ -5,7 +5,7 @@ use otlyra_platform::{Key, Modifiers, Painter, PlatformEvent, Viewport};
 use super::*;
 use crate::fetcher::{Loaded, Loader};
 use crate::menu::Command;
-use crate::ui::SystemPage;
+use crate::ui::{SystemPage, UiAction};
 
 struct Pages;
 
@@ -62,6 +62,275 @@ fn paint(browser: &mut Browser) {
         &mut otlyra_gfx::RecordingPainter::new(),
         Viewport::new(800, 600, 1.0),
     );
+}
+
+fn branch_rows(browser: &Browser) -> Vec<(TabId, Option<TabId>)> {
+    browser
+        .tabs
+        .iter()
+        .map(|tab| (tab.id, tab.opener))
+        .collect()
+}
+
+fn open_child(browser: &mut Browser, parent: TabId, url: &str) -> TabId {
+    browser.open_link_in_new_tab(parent, url);
+    settle(browser);
+    browser.active_id()
+}
+
+#[test]
+fn links_form_a_preorder_tree_without_moving_roots_or_changing_navigation() {
+    let mut browser = loaded();
+    let root = browser.active_id();
+    let other = browser.open_tab();
+    let child = open_child(&mut browser, root, "https://child.example/");
+    let grandchild = open_child(&mut browser, child, "https://grandchild.example/");
+    let sibling = open_child(&mut browser, root, "https://sibling.example/");
+    let expected = [
+        (root, None),
+        (child, Some(root)),
+        (grandchild, Some(child)),
+        (sibling, Some(root)),
+        (other, None),
+    ];
+    assert_eq!(branch_rows(&browser), expected);
+
+    browser.apply(UiAction::SetTabBranchCollapsed(root.0, true));
+    browser.apply(UiAction::SetTabBranchCollapsed(sibling.0, true));
+    assert!(browser.tabs[0].branch_collapsed);
+    assert!(
+        !browser.tabs[3].branch_collapsed,
+        "a leaf cannot be collapsed"
+    );
+    assert_eq!(branch_rows(&browser), expected);
+    assert_eq!(browser.active_id(), sibling);
+    assert_eq!(browser.tabs[3].url, "https://sibling.example/");
+    assert!(browser.world.page(child).is_some());
+
+    browser.move_tab(child, 3);
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            expected[0],
+            expected[3],
+            expected[1],
+            expected[2],
+            expected[4]
+        ]
+    );
+    browser.move_tab(root, 4);
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            expected[4],
+            expected[0],
+            expected[3],
+            expected[1],
+            expected[2]
+        ]
+    );
+    assert_eq!(browser.active_id(), sibling);
+}
+
+#[test]
+fn closing_reparents_to_the_live_ancestor_and_reopening_does_not_reclaim_children() {
+    let mut browser = loaded();
+    let root = browser.active_id();
+    let child = open_child(&mut browser, root, "https://child.example/");
+    let grandchild = open_child(&mut browser, child, "https://grandchild.example/");
+    let grandchild_nav = browser.tabs[browser.active].navigation;
+    let sibling = open_child(&mut browser, root, "https://sibling.example/");
+    let other = browser.open_tab();
+    browser.close_tab(browser.tab_index(child).unwrap());
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            (root, None),
+            (grandchild, Some(root)),
+            (sibling, Some(root)),
+            (other, None)
+        ]
+    );
+    assert_eq!(browser.active_id(), sibling);
+    assert_eq!(browser.tabs[1].navigation, grandchild_nav);
+    browser.close_tab(browser.tab_index(root).unwrap());
+    assert_eq!(
+        branch_rows(&browser),
+        [(grandchild, None), (sibling, None), (other, None)]
+    );
+
+    assert!(browser.reopen_closed_tab());
+    assert_ne!(browser.active_id(), root);
+    assert!(browser.tabs.iter().all(|tab| tab.opener.is_none()));
+    assert_eq!(browser.tabs.len(), 4);
+}
+
+#[test]
+fn pinning_and_grouping_detach_only_the_moved_tab() {
+    let mut browser = loaded();
+    let root = browser.active_id();
+    let child = open_child(&mut browser, root, "https://child.example/");
+    let grandchild = open_child(&mut browser, child, "https://grandchild.example/");
+    let sibling = open_child(&mut browser, root, "https://sibling.example/");
+    browser.apply(UiAction::SetTabBranchCollapsed(child.0, true));
+    browser.apply(UiAction::CreateTabGroup(child.0));
+    assert!(browser.tabs[0].pinned);
+    assert!(browser.tabs[0].group.is_some());
+    assert!(!browser.tabs[0].branch_collapsed);
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            (child, None),
+            (root, None),
+            (grandchild, Some(root)),
+            (sibling, Some(root))
+        ]
+    );
+    let from_pinned = open_child(&mut browser, child, "https://standalone.example/");
+    assert_eq!(browser.tabs.last().unwrap().id, from_pinned);
+    assert_eq!(browser.tabs.last().unwrap().opener, None);
+
+    browser.set_tab_pinned(root, true);
+    browser.set_tab_pinned(root, false);
+    let index = browser.tab_index(root).unwrap();
+    assert_eq!(index, browser.tabs.len() - 1);
+    assert_eq!(browser.tabs[index].opener, None);
+    assert!(browser.tabs.iter().all(|tab| tab.opener.is_none()));
+}
+
+#[test]
+fn a_duplicate_and_a_restored_child_are_roots_outside_the_live_branch() {
+    let mut browser = loaded();
+    let root = browser.active_id();
+    let child = open_child(&mut browser, root, "https://child.example/");
+    let grandchild = open_child(&mut browser, child, "https://grandchild.example/");
+    let other = browser.open_tab();
+    browser.select_tab(browser.tab_index(child).unwrap());
+    browser.duplicate_tab();
+    let dupe = browser.active_id();
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            (root, None),
+            (child, Some(root)),
+            (grandchild, Some(child)),
+            (dupe, None),
+            (other, None)
+        ]
+    );
+    browser.close_tab(browser.tab_index(child).unwrap());
+    assert!(browser.reopen_closed_tab());
+    let restored = browser.active_id();
+    assert_eq!(
+        branch_rows(&browser),
+        [
+            (root, None),
+            (grandchild, Some(root)),
+            (restored, None),
+            (dupe, None),
+            (other, None)
+        ]
+    );
+}
+
+#[test]
+fn pinning_moves_the_tab_without_reloading_or_losing_document_focus() {
+    let mut browser = loaded();
+    let first = browser.active_id();
+    let second = browser.open_tab();
+    let third = browser.open_tab();
+    let visits = browser.history.visits().count();
+    browser.activate_surface(SURFACE_PAGE);
+
+    browser.set_tab_pinned(second, true);
+    browser.apply(UiAction::SetTabPinned(first.0, true));
+
+    let order = |browser: &Browser| browser.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+    assert_eq!(order(&browser), [second, first, third]);
+    assert_eq!(browser.active_id(), first);
+    assert_eq!(browser.keyboard_surface, SURFACE_PAGE);
+    assert_eq!(browser.tabs[browser.active].history.len(), 1);
+    assert!(browser.world.page(first).is_some());
+    assert!(!browser.world.loading(first));
+    assert_eq!(browser.history.visits().count(), visits);
+
+    browser.move_tab(third, 0);
+    browser.move_tab(first, 0);
+    assert_eq!(order(&browser), [first, second, third]);
+    browser.set_tab_pinned(first, false);
+    assert_eq!(order(&browser), [second, third, first]);
+    assert_eq!(browser.active_id(), first);
+}
+
+#[test]
+fn groups_keep_members_when_collapsed_and_release_them_when_removed() {
+    let mut browser = loaded();
+    let first = browser.active_id();
+    let second = browser.open_tab();
+    let third = browser.open_tab();
+    let regular = browser.open_tab();
+    browser.apply(UiAction::CreateTabGroup(first.0));
+    browser.apply(UiAction::CreateTabGroup(third.0));
+    let source = browser.tab_groups[0].id;
+    let target = browser.tab_groups[1].id;
+    browser.apply(UiAction::RenameTabGroup(source, "  Work  ".to_owned()));
+    browser.apply(UiAction::RenameTabGroup(source, " ".to_owned()));
+    assert_eq!(browser.tab_groups[0].name, "Work");
+    browser.apply(UiAction::MoveTabToGroup(second.0, Some(source)));
+    browser.apply(UiAction::SetTabGroupCollapsed(source, true));
+    assert!(browser.tab_groups[0].collapsed);
+    assert_eq!(browser.active_id(), first);
+    assert_eq!(browser.tabs.len(), 4);
+    assert_eq!(browser.tabs[1].group, Some(source));
+
+    browser.apply(UiAction::MoveTabToGroup(first.0, Some(target)));
+    browser.move_tab(third, 0);
+    assert_eq!(browser.tabs[0].id, second, "drag cannot leave a group");
+    assert_eq!(browser.tabs[1].id, third);
+    assert_eq!(browser.active_id(), first);
+    browser.apply(UiAction::SetTabPinned(second.0, false));
+    assert_eq!(browser.tabs.last().unwrap().id, second);
+    assert!(!browser.tabs.last().unwrap().pinned);
+    assert_eq!(browser.tabs.last().unwrap().group, None);
+
+    browser.apply(UiAction::RemoveTabGroup(target));
+    browser.apply(UiAction::MoveTabToGroup(regular.0, Some(target)));
+    assert_eq!(browser.tab_groups.len(), 1);
+    assert_eq!(browser.tabs.len(), 4);
+    assert!(
+        browser.tabs[..2]
+            .iter()
+            .all(|tab| tab.pinned && tab.group.is_none())
+    );
+    assert_eq!(browser.active_id(), first);
+    assert!(browser.world.page(first).is_some());
+}
+
+#[test]
+fn a_reopened_tab_restores_its_group_only_if_it_still_exists() {
+    let mut browser = loaded();
+    let original = browser.active_id();
+    let regular = browser.open_tab();
+    browser.apply(UiAction::CreateTabGroup(original.0));
+    let group = browser.tab_groups[0].id;
+    browser.duplicate_tab();
+    let duplicate = browser.active_id();
+    assert!(!browser.tabs[browser.active].pinned);
+    assert_eq!(browser.tabs[browser.active].group, None);
+
+    browser.close_tab(browser.tab_index(original).unwrap());
+    assert!(browser.reopen_closed_tab());
+    assert_ne!(browser.active_id(), original);
+    assert!(browser.tabs[0].pinned);
+    assert_eq!(browser.tabs[0].group, Some(group));
+
+    browser.close_tab(0);
+    browser.apply(UiAction::RemoveTabGroup(group));
+    browser.set_tab_pinned(duplicate, true);
+    assert!(browser.reopen_closed_tab());
+    assert!(browser.tabs[browser.active].pinned);
+    assert_eq!(browser.tabs[browser.active].group, None);
+    assert_eq!(browser.tabs[2].id, regular);
 }
 
 #[test]

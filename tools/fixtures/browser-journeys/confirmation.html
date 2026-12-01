@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Saved profile</title>
+<h1 id="confirmation">Saved profile</h1>
+<script>
+  const name = new URLSearchParams(location.search).get("name");
+  document.querySelector("#confirmation").textContent = "Saved: " + name;
+</script>

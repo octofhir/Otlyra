@@ -317,8 +317,7 @@ fn indexed_name(filename: &str, index: usize) -> String {
 /// Where downloads go when nothing has said otherwise.
 ///
 /// The platform's own Downloads folder, asked of the platform rather than guessed
-/// at. `preferences::path` works its own directory out by hand and says why — a
-/// configuration directory is three stable cases — and this one is deliberately
+/// at. The profile directory is three stable cases, and this one is deliberately
 /// not that: on Linux it is whatever `~/.config/user-dirs.dirs` names, which may
 /// be localized, relative, or missing, and on Windows it is a Known Folder the
 /// reader may have moved and that no environment variable reports. `$HOME/Downloads`

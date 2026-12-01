@@ -30,12 +30,15 @@ mod navigation;
 mod painter;
 mod pump;
 mod system_pages;
+mod tab_organization;
+mod tab_tree;
 mod tabs;
 mod threaded;
 mod world;
 mod zoom;
 
 pub use devtools::Chosen;
+pub use tab_organization::{TabGroup, TabGroupId};
 pub use tabs::{HistoryEntry, Readiness, Tab, TabId};
 pub use threaded::{WindowBrowser, WindowTab};
 pub use zoom::ZoomStep;
@@ -58,6 +61,8 @@ pub struct Browser {
     /// Recently closed tab metadata. Documents and script worlds are released
     /// on close and fetched again when a tab is restored.
     closed_tabs: std::collections::VecDeque<tabs::ClosedTab>,
+    /// Local sidebar groups; shared in immutable snapshots with native chrome.
+    tab_groups: std::sync::Arc<Vec<TabGroup>>,
     /// The pages, and everything fetched and run for them.
     world: PageWorld,
     /// When the current load started, so the spinner has something to turn by.
@@ -124,6 +129,8 @@ pub struct Browser {
     /// is the browser's, and two tabs showing two copies of it could disagree
     /// about what it currently says.
     settings: SettingsSurface,
+    /// Only a regular browser run can save preferences or attach disk stores.
+    profile: crate::profile::ProfileMode,
     /// What this program is.
     about: AboutSurface,
     /// The panel that shows what the engine built.
@@ -147,7 +154,7 @@ pub struct Browser {
     downloads_page: DownloadsSurface,
     /// What the reader kept, which outlives every tab and every run.
     bookmarks: crate::bookmarks::BookmarkStore,
-    /// The one jar. In memory until a shell asks for it: see `persist_cookies`.
+    /// The one jar. In memory unless the shell opens a persistent profile.
     cookies: crate::cookies::CookieStore,
     /// What the cache may do about the next navigation. Set by a reload and
     /// cleared by the navigation it was set for.
@@ -258,6 +265,7 @@ impl Browser {
             tabs: vec![Tab::blank()],
             active: 0,
             closed_tabs: std::collections::VecDeque::new(),
+            tab_groups: std::sync::Arc::default(),
             load_started: std::time::Instant::now(),
             interface: true,
             window_visible: true,
@@ -280,6 +288,7 @@ impl Browser {
             keyboard_surface: SURFACE_CHROME,
             context_target: None,
             settings: SettingsSurface::with(settings),
+            profile: crate::profile::ProfileMode::Ephemeral,
             inspector: crate::inspector::Inspector::new(),
             about: AboutSurface::new(),
             clipboard: Box::new(crate::clipboard::InMemory::default()),
@@ -289,8 +298,6 @@ impl Browser {
             downloads: crate::downloads::DownloadStore::default(),
             downloads_writer: crate::downloads::DownloadWriter::new(),
             downloads_page: DownloadsSurface::new(),
-            // In memory, and nothing on disk until a shell asks for it: see
-            // `persist_bookmarks`.
             bookmarks: crate::bookmarks::BookmarkStore::default(),
             cookies: crate::cookies::CookieStore::in_memory(),
             next_cache_mode: otlyra_net::CacheMode::Default,

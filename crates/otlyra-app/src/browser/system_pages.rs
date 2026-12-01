@@ -12,6 +12,21 @@ use crate::settings;
 use super::{Browser, SURFACE_CHROME};
 
 impl Browser {
+    pub(super) fn handle_about_action(&mut self, action: crate::about::Action) {
+        match action {
+            crate::about::Action::None => {}
+            crate::about::Action::OpenSettings => self.open_system(crate::ui::SystemPage::Settings),
+            crate::about::Action::CopyCommand(command) => self.clipboard.write(command.to_owned()),
+        }
+    }
+
+    /// Save this run's settings only if the shell attached an on-disk profile.
+    pub(super) fn save_preferences(&self) {
+        if let Some(directory) = self.profile.directory() {
+            crate::preferences::save(directory, &self.settings.settings);
+        }
+    }
+
     /// Save the preferences if the surface has changed one.
     ///
     /// Compared rather than announced, because every change already goes through
@@ -24,7 +39,7 @@ impl Browser {
         // The appearance is a preference like the rest, so the one place that
         // notices a preference changing is the one place the palette follows it.
         self.apply_theme();
-        crate::preferences::save(&self.settings.settings);
+        self.save_preferences();
     }
 
     /// Answer what the settings surface reported and could not do itself.
@@ -58,7 +73,7 @@ impl Browser {
                     .apply(settings::Action::SetDownloadDirectory(
                         chosen.to_string_lossy().into_owned(),
                     ));
-                crate::preferences::save(&self.settings.settings);
+                self.save_preferences();
             }
             _ => {}
         }
@@ -131,32 +146,21 @@ impl Browser {
         self.accessibility_dirty = true;
     }
 
-    /// Keep bookmarks between runs, reading what the last one left.
-    ///
-    /// Called by the shell for a browser a person is using, beside the system
-    /// clipboard and for the same reason: a window means a person, and a person
-    /// expects what they kept to still be there tomorrow. Every headless mode — a
-    /// screenshot, an automation session, a test — keeps the in-memory store, so
-    /// none of them can read or overwrite that person's bookmarks.
-    pub fn persist_bookmarks(&mut self) {
-        self.bookmarks = crate::bookmarks::BookmarkStore::persisted();
+    /// Open the shell's profile once, before the first navigation. An ephemeral
+    /// run keeps the stores from the constructor and has no path to save to.
+    pub fn open_profile(&mut self, profile: crate::profile::ProfileMode) {
+        let Some(directory) = profile.directory() else {
+            return;
+        };
+        assert!(self.profile.directory().is_none(), "profile already open");
+        self.bookmarks = crate::bookmarks::BookmarkStore::persisted(directory);
+        self.cookies.persist(directory);
+        self.world.persist_local_storage(directory);
+        self.world.set_code_cache(std::sync::Arc::new(
+            otlyra_script::code_cache::CodeCache::new(directory.join("code-cache")),
+        ));
+        self.profile = profile;
         self.sync_address();
-    }
-
-    /// Keep the cookies the last run left, and write every change from now on.
-    ///
-    /// The same rule as the bookmarks and for a sharper reason: the file is
-    /// somebody's signed-in sessions, so every headless mode — a screenshot, an
-    /// automation session, a test — keeps the in-memory jar and none of them can
-    /// read or overwrite it.
-    ///
-    /// The jar handed to the loader is unchanged by this; only what is in it and
-    /// where it is written are.
-    pub fn persist_cookies(&mut self) {
-        self.cookies.persist();
-        // What sites keep in `localStorage` goes with their cookies: the
-        // same person's, kept for the same reason, under the same rule.
-        self.world.persist_local_storage();
     }
 
     /// The jar, to hand to a loader before the browser is built.
@@ -175,14 +179,6 @@ impl Browser {
     /// before the browser and both have to hold the one cache.
     pub fn set_cache(&mut self, cache: otlyra_net::SharedCache) {
         self.cache = Some(cache);
-    }
-
-    /// Keep the compiled form of fetched scripts in `directory`, beside the
-    /// HTTP cache that fetched them and cleared with it.
-    pub fn set_code_cache(&mut self, directory: std::path::PathBuf) {
-        self.world.set_code_cache(std::sync::Arc::new(
-            otlyra_script::code_cache::CodeCache::new(directory),
-        ));
     }
 
     /// What has already been fetched, for a surface that lists it or empties it.

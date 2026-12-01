@@ -97,7 +97,9 @@ impl Snapshot {
                     browser.cookies_page.focused(),
                     browser.cookies_page.describe(),
                 ),
-                Some(SystemPage::About) => (browser.about.focused(), browser.about.describe()),
+                Some(SystemPage::About | SystemPage::Automation) => {
+                    (browser.about.focused(), browser.about.describe())
+                }
                 _ => (None, Vec::new()),
             };
             cache.focused = focused;
@@ -152,6 +154,7 @@ impl Snapshot {
             metadata: Arc::new(SnapshotMetadata {
                 serial,
                 tabs: Arc::clone(&cache.tabs),
+                groups: Arc::clone(&browser.tab_groups),
                 active: browser.active,
                 window_visible: browser.window_visible,
                 labels: Arc::clone(&cache.labels),
@@ -193,6 +196,7 @@ impl SnapshotMetadata {
         self.context == previous.context
             && self.serial == previous.serial
             && self.tabs == previous.tabs
+            && Arc::ptr_eq(&self.groups, &previous.groups)
             && self.active == previous.active
             && self.window_visible == previous.window_visible
             && self.viewport == previous.viewport
@@ -385,7 +389,7 @@ pub(super) fn content_loop(
                         .apply(crate::settings::Action::SetDownloadDirectory(
                             path.to_string_lossy().into_owned(),
                         ));
-                    crate::preferences::save(&browser.settings.settings);
+                    browser.save_preferences();
                 }
                 Command::Shutdown => break 'content,
                 Command::Visibility(visible) => {
@@ -420,6 +424,7 @@ pub(super) fn content_loop(
                         chrome,
                         action,
                         event,
+                        position,
                         clipboard,
                         system_index,
                     } = *input;
@@ -481,12 +486,22 @@ pub(super) fn content_loop(
                         | UiAction::SelectTab(_)
                         | UiAction::CloseTabId(_)
                         | UiAction::SelectTabId(_)
-                        | UiAction::MoveTab { .. } => {}
+                        | UiAction::MoveTab { .. }
+                        | UiAction::SetTabPinned(..)
+                        | UiAction::CreateTabGroup(_)
+                        | UiAction::RenameTabGroup(..)
+                        | UiAction::MoveTabToGroup(..)
+                        | UiAction::SetTabGroupCollapsed(..)
+                        | UiAction::SetTabBranchCollapsed(..)
+                        | UiAction::RemoveTabGroup(_) => {}
                         UiAction::NavigateInNewTab(url) => browser.navigate(&url),
                         UiAction::OpenPage(page) => browser.open_system(page),
                         action => browser.apply(action),
                     }
                     if let Some(mut event) = event {
+                        if let Some(position) = position {
+                            browser.pointer = position;
+                        }
                         if let (Some(index), PlatformEvent::AccessibilityRequest { node, .. }) =
                             (system_index, &mut event)
                         {

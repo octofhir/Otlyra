@@ -415,12 +415,10 @@ impl PageWorld {
     /// Keep `localStorage` in the profile from now on: what the last run left,
     /// and every change written back a moment after it is made. Called before
     /// any page loads, so every page shares the one area.
-    pub(super) fn persist_local_storage(&mut self) {
-        if let Some(directory) = crate::preferences::directory() {
-            self.local_storage = std::sync::Arc::new(
-                otlyra_script::storage::StorageArea::persisted(directory.join("local-storage.tsv")),
-            );
-        }
+    pub(super) fn persist_local_storage(&mut self, directory: &std::path::Path) {
+        self.local_storage = std::sync::Arc::new(otlyra_script::storage::StorageArea::persisted(
+            directory.join("local-storage.tsv"),
+        ));
     }
 
     /// Keep the compiled form of every page's fetched scripts in `cache`.

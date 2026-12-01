@@ -127,25 +127,40 @@ fn a_browser_page_describes_the_controls_it_drew() {
     );
 }
 
+#[test]
+fn automation_help_is_local_and_exposes_a_copyable_command() {
+    let mut browser = Browser::new(NoNetwork);
+    browser.navigate("about:mcp");
+    frame(&mut browser, 560.0, 620.0);
+    assert_eq!(browser.system_page(), Some(SystemPage::Automation));
+    assert_eq!(browser.url(), "about:automation");
+    assert!(!browser.loading());
+
+    let update = browser.accessibility().expect("a tree");
+    assert!(update.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.starts_with("Automation starts in memory"))
+    }));
+    let (id, _) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Copy MCP command"))
+        .expect("copy button");
+    browser.on_event(PlatformEvent::AccessibilityRequest {
+        node: *id,
+        action: otlyra_platform::AccessibilityAction::Focus,
+    });
+    assert!(browser.clipboard.read().is_none());
+    browser.on_event(PlatformEvent::AccessibilityRequest {
+        node: *id,
+        action: otlyra_platform::AccessibilityAction::Activate,
+    });
+    assert_eq!(browser.clipboard.read().as_deref(), Some("otlyra --mcp"));
+}
+
 /// A press asked for by a reader does what a click on the same control does.
 #[test]
 fn a_reader_can_throw_a_switch_on_the_settings() {
-    // Throwing a switch saves the preferences, and saving them must not reach
-    // the file the person running the tests browses with. Nothing in this
-    // binary loads them any more, so pointing the write somewhere else is the
-    // whole of what this needs.
-    //
-    // SAFETY: set to one constant value, once, and only ever read by
-    // `preferences::path` — never changed under a running read.
-    unsafe {
-        std::env::set_var(
-            "OTLYRA_CONFIG_DIR",
-            std::env::temp_dir().join("otlyra-tests"),
-        )
-    };
-    std::fs::create_dir_all(std::env::temp_dir().join("otlyra-tests"))
-        .expect("a place to save preferences");
-
     let mut browser = Browser::new(NoNetwork);
     browser.open_system(SystemPage::Settings);
     frame(&mut browser, 1000.0, 700.0);

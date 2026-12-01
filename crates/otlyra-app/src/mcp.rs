@@ -151,6 +151,23 @@ fn tools() -> Vec<Tool> {
     fn nothing() -> Value {
         json!({ "type": "object", "properties": {} })
     }
+    fn tab_open() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "background": { "type": "boolean", "description": "Keep the current tab active." },
+            },
+        })
+    }
+    fn tab_context() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "context": { "type": "string", "description": "The tab ID from browser_tabs or browser_tab_open." },
+            },
+            "required": ["context"],
+        })
+    }
     fn url() -> Value {
         json!({
             "type": "object",
@@ -452,9 +469,8 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "browser_wait",
-            description: "Wait for the page to finish loading, and say whether a selector is on \
-                          it once it has. Note that without a script engine a loaded document \
-                          does not change on its own, so this answers as soon as loading ends.",
+            description: "Wait for the page to finish loading, then check a selector once. \
+                          It does not keep polling for later changes to the page.",
             method: "otlyra:waitFor",
             schema: waiting,
             prepare: same,
@@ -482,9 +498,34 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "browser_tabs",
-            description: "Every tab that is open, and where each one is.",
+            description: "List open tabs with their URLs and IDs for browser_tab_activate or browser_tab_close.",
             method: "browsingContext.getTree",
             schema: nothing,
+            prepare: same,
+        },
+        Tool {
+            name: "browser_tab_open",
+            description: "Open a blank tab and return its ID. It becomes active unless background is set.",
+            method: "browsingContext.create",
+            schema: tab_open,
+            prepare: |arguments| match arguments.get("background") {
+                None => Ok(json!({})),
+                Some(Value::Bool(background)) => Ok(json!({ "background": background })),
+                Some(_) => Err("background must be a boolean".to_owned()),
+            },
+        },
+        Tool {
+            name: "browser_tab_activate",
+            description: "Switch to the tab with the given ID, so the next page command acts on it.",
+            method: "browsingContext.activate",
+            schema: tab_context,
+            prepare: same,
+        },
+        Tool {
+            name: "browser_tab_close",
+            description: "Close the tab with the given ID without switching away from a different active tab.",
+            method: "browsingContext.close",
+            schema: tab_context,
             prepare: same,
         },
         Tool {
@@ -887,6 +928,49 @@ mod tests {
                 assert_ne!(error.code, "unknown command", "{}: {error:?}", tool.name);
             }
         }
+    }
+
+    #[test]
+    fn tab_tools_act_on_the_named_tab_without_stealing_focus() {
+        let mut session = session();
+        let mut call = |name, arguments| {
+            ask(
+                &mut session,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": name, "arguments": arguments } }),
+            )["result"]
+                .clone()
+        };
+        let decode = |reply: Value| -> Value {
+            assert_ne!(reply["isError"], true, "{reply}");
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let first = decode(call("browser_tabs", json!({})))["contexts"][0]["context"].clone();
+        let opened = decode(call("browser_tab_open", json!({ "background": true })));
+        let second = opened["context"].clone();
+        assert_ne!(first, second);
+        assert_eq!(
+            decode(call(
+                "browser_navigate",
+                json!({ "url": "https://first.example/" })
+            ))["url"],
+            "https://first.example/"
+        );
+        decode(call("browser_tab_activate", json!({ "context": second })));
+        decode(call(
+            "browser_navigate",
+            json!({ "url": "https://second.example/" }),
+        ));
+        decode(call("browser_tab_close", json!({ "context": first })));
+        assert_eq!(
+            call("browser_tab_close", json!({ "context": first }))["isError"],
+            true,
+            "a retired ID must not close the active tab"
+        );
+        let tabs = decode(call("browser_tabs", json!({})));
+        assert_eq!(tabs["contexts"].as_array().unwrap().len(), 1);
+        assert_eq!(tabs["contexts"][0]["context"], second);
+        assert_eq!(tabs["contexts"][0]["url"], "https://second.example/");
     }
 
     #[test]

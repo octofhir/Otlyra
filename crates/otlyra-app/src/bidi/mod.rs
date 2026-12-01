@@ -232,6 +232,8 @@ pub struct Session {
     events: Vec<String>,
     /// Whether `session.new` has been answered.
     open: bool,
+    /// `browser.close` ends the standalone automation process, not just its client.
+    close_requested: bool,
     /// How large a screenshot is taken at.
     viewport: (u32, u32),
     /// How far through the journal this client has been told.
@@ -418,6 +420,7 @@ impl Session {
             browser,
             events: Vec::new(),
             open: false,
+            close_requested: false,
             viewport,
             // Start where the journal is *now*: a client that connects to a
             // browser which has been running for an hour wants what happens
@@ -442,6 +445,11 @@ impl Session {
                     .split_once('.')
                     .is_some_and(|(module, _)| name == module)
         })
+    }
+
+    /// The transport has to return after sending the `browser.close` reply.
+    pub fn close_requested(&self) -> bool {
+        self.close_requested
     }
 
     /// Answer one command, waiting for it if it needs waiting for.
@@ -723,12 +731,9 @@ impl Session {
 
             // --- browser ---------------------------------------------------
             "browser.close" => {
-                // The session goes with it. There is no window to shut from
-                // here — the shell owns that — so what this can honestly do is
-                // end the session, which is what a client is asking for when it
-                // says it is finished.
                 self.open = false;
                 self.events.clear();
+                self.close_requested = true;
                 Ok(json!({}))
             }
             "browser.getUserContexts" => Ok(json!({
@@ -759,13 +764,13 @@ impl Session {
                 Ok(json!({ "context": context_name(id) }))
             }
             "browsingContext.close" => {
-                let index = self.target(command)?;
+                let index = self.explicit_tab(command)?;
                 self.browser.close_tab(index);
                 Ok(json!({}))
             }
             "browsingContext.activate" => {
-                // `target` already switched to it, which is the whole command.
-                self.target(command)?;
+                let index = self.explicit_tab(command)?;
+                self.browser.select_tab(index);
                 Ok(json!({}))
             }
             "browsingContext.setViewport" => {
@@ -1412,16 +1417,8 @@ impl Session {
     ///
     /// # What waiting can and cannot mean here
     ///
-    /// With no script engine, nothing changes a loaded document. So a wait for a
-    /// selector is a wait for the *load*, and then one look: a selector that is
-    /// not there when the load finished will not appear later, and a command that
-    /// slept five seconds to discover that would be five seconds of an agent's
-    /// time spent proving something already known. The timeout is therefore spent
-    /// on the load and not on a poll, and the answer says which it was.
-    ///
-    /// This is the one command here whose meaning will change at M12, and it is
-    /// written so the change is additive: the shape of the answer is already
-    /// *found or not, and how long it took*.
+    /// Wait for the load, then match the selector once. This does not poll a
+    /// loaded document for changes made by later script tasks.
     fn wait_for(&mut self, command: &Command) -> Result<Value, Error> {
         let timeout = command
             .params
@@ -2176,6 +2173,18 @@ impl Session {
             "parent": Value::Null,
             "userContext": "default",
         })
+    }
+
+    /// Tab-management commands must never fall back to another tab.
+    fn explicit_tab(&self, command: &Command) -> Result<usize, Error> {
+        let name = command
+            .params
+            .get("context")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invalid("this command needs a context"))?;
+        context_id(name)
+            .and_then(|id| self.browser.tab_index(id))
+            .ok_or_else(|| Error::no_such_context(name))
     }
 
     /// Which tab a command is aimed at, made active so the browser acts on it.

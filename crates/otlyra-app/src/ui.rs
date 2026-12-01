@@ -27,6 +27,7 @@ mod sidebar;
 
 pub use crate::widget::Rect;
 
+use crate::browser::{TabGroup, TabGroupId};
 use crate::clipboard::Clipboard;
 use crate::widget::controls::{self, Elide, FieldHit, FieldView, TextInput};
 use crate::widget::icon;
@@ -60,6 +61,7 @@ const CONTEXT_SCOPE: FocusScopeId = FocusScopeId::new(2);
 /// And for the find bar, whose field, arrows and cross are the whole of where
 /// Tab may go while it is open.
 const FIND_SCOPE: FocusScopeId = FocusScopeId::new(3);
+const RENAME_GROUP_SCOPE: FocusScopeId = FocusScopeId::new(4);
 
 /// The widest a tab is allowed to be, however few there are.
 const TAB_MAX_WIDTH: f64 = 220.0;
@@ -415,6 +417,32 @@ pub enum UiAction {
     SelectTab(usize),
     /// Select the tab identified when its control was built. Retired ids do nothing.
     SelectTabId(u64),
+    /// Keep a tab in the pinned section, or return it to ordinary tabs.
+    SetTabPinned(u64, bool),
+    /// Create a group and put this tab in it.
+    CreateTabGroup(u64),
+    /// Apply a nonempty name to the group.
+    RenameTabGroup(TabGroupId, String),
+    /// Change membership without closing the tab.
+    MoveTabToGroup(u64, Option<TabGroupId>),
+    /// Hide or show the group's inactive tabs.
+    SetTabGroupCollapsed(TabGroupId, bool),
+    /// Hide or show the inactive descendants of a tab in the opener tree.
+    SetTabBranchCollapsed(u64, bool),
+    /// Dissolve the group without closing its tabs.
+    RemoveTabGroup(TabGroupId),
+    /// Open the sidebar's tab command menu (handled by the interface).
+    ShowTabActions(u64),
+    /// Open the sidebar's group command menu (handled by the interface).
+    ShowTabGroupActions(TabGroupId),
+    /// Page through available groups in the sidebar's tab menu.
+    PageTabGroupChoices(usize),
+    /// Open the group's name editor (handled by the interface).
+    BeginRenameTabGroup(TabGroupId),
+    /// The pointer landed on a position in the group's name editor.
+    RenameGroupHit(FieldHit),
+    /// Submit the group's name (handled by the interface).
+    CommitRenameTabGroup,
     /// Load the active tab's address again.
     Reload,
     /// Stop waiting for the active tab's current navigation.
@@ -602,6 +630,8 @@ pub enum SystemPage {
     Cache,
     /// What this program is.
     About,
+    /// How to drive the browser with MCP or BiDi.
+    Automation,
 }
 
 impl SystemPage {
@@ -619,6 +649,7 @@ impl SystemPage {
                 | Self::Cookies
                 | Self::Cache
                 | Self::About
+                | Self::Automation
         )
     }
 
@@ -638,6 +669,7 @@ impl SystemPage {
             Self::Cookies => "about:cookies",
             Self::Cache => "about:cache",
             Self::About => "about:otlyra",
+            Self::Automation => "about:automation",
         }
     }
 
@@ -658,6 +690,7 @@ impl SystemPage {
             "downloads" => Self::Downloads,
             "cookies" => Self::Cookies,
             "cache" => Self::Cache,
+            "automation" | "mcp" => Self::Automation,
             // `about:` on its own is the browser talking about itself, which is
             // what every other browser does with it too.
             "otlyra" | "about" | "version" | "" => Self::About,
@@ -675,6 +708,7 @@ impl SystemPage {
             Self::Cookies => "Cookies",
             Self::Cache => "Cache",
             Self::About => "About Otlyra",
+            Self::Automation => "Automation",
         }
     }
 }
@@ -689,6 +723,14 @@ pub struct TabLabel {
     pub title: String,
     /// Whether it is still loading.
     pub loading: bool,
+    /// Whether this tab is kept in the sidebar's pinned section.
+    pub pinned: bool,
+    /// Optional membership in a group of pinned tabs.
+    pub group: Option<TabGroupId>,
+    /// Stable identity of the ordinary tab that opened this tab, if any.
+    pub opener: Option<u64>,
+    /// Whether this tab hides its inactive descendants in the sidebar.
+    pub branch_collapsed: bool,
 }
 
 /// Everything the interface's appearance is a function of.
@@ -699,16 +741,16 @@ pub struct TabLabel {
 /// the interface draws has to be added here to be drawn, because otherwise it
 /// does not appear until something else changes.
 ///
-/// The window's *height* is deliberately absent. The interface is a fixed band
-/// at the top: dragging the bottom edge of the window changes what the page has
-/// to lay out in and nothing about the toolbar. The one exception is an open
-/// menu, which hangs below the band — so the height only counts while it is
-/// open, and that is what `menu` carries.
+/// The top chrome is a fixed-height band. The window height only matters to
+/// the sidebar and to popups that are allowed to extend past the band.
 #[derive(Clone, PartialEq)]
 struct Appearance {
     width: f64,
     sidebar: Option<sidebar::Look>,
     tabs: Arc<[TabLabel]>,
+    groups: Arc<Vec<TabGroup>>,
+    group_name: Option<TextField>,
+    drop_group: Option<TabGroupId>,
     active: usize,
     history: (bool, bool),
     spinner: Option<f32>,
@@ -757,24 +799,36 @@ struct FindLook {
 }
 
 impl Appearance {
+    fn chrome_left(&self) -> f64 {
+        self.sidebar.map_or(0.0, sidebar::Look::width)
+    }
+
     fn pointer_in_band(&self, top: f64, bottom: f64) -> Option<(f64, f64, bool)> {
         let (x, y) = self.pointer;
         (x >= 0.0 && y >= top && y < bottom).then_some((x, y, self.pointer_down))
     }
 
+    fn pointer_in_chrome(&self) -> bool {
+        self.pointer.0 >= self.chrome_left() && self.pointer_in_band(0.0, UI_HEIGHT).is_some()
+    }
+
     fn same_chrome(&self, other: &Self) -> bool {
-        let (Some(sidebar), Some(other_sidebar)) = (self.sidebar, other.sidebar) else {
-            return false;
-        };
-        if sidebar.title_opacity() != other_sidebar.title_opacity() {
+        if self.sidebar.is_none()
+            || other.sidebar.is_none()
+            || self.chrome_left() != other.chrome_left()
+        {
             return false;
         }
         let mut chrome = self.clone();
         chrome.sidebar = other.sidebar;
+        if self.popup.is_none() && other.popup.is_none() {
+            chrome.groups.clone_from(&other.groups);
+            chrome.drop_group = other.drop_group;
+        }
         if self.popup.is_none()
             && other.popup.is_none()
-            && self.pointer_in_band(0.0, UI_HEIGHT).is_none()
-            && other.pointer_in_band(0.0, UI_HEIGHT).is_none()
+            && !self.pointer_in_chrome()
+            && !other.pointer_in_chrome()
         {
             chrome.pointer = other.pointer;
             chrome.pointer_down = other.pointer_down;
@@ -800,7 +854,7 @@ struct TabAppearance {
     spinner: Option<f32>,
     focus: Option<FocusId>,
     tab_scroll: f64,
-    title_opacity: f32,
+    sidebar_toggle: Option<(&'static str, bool, bool)>,
 }
 
 struct TabStripRenderNode;
@@ -870,6 +924,7 @@ struct TabDrag {
     /// Whether the pointer has passed the threshold. Until it does, the press
     /// is still just a press, and letting go is a click on the tab.
     started: bool,
+    drop_group: Option<TabGroupId>,
 }
 
 /// What the pointer has been resting on, and since when.
@@ -898,6 +953,33 @@ const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(600)
 /// Far enough that a click with an unsteady hand stays a click, near enough
 /// that a deliberate drag starts before the reader wonders whether it will.
 const DRAG_THRESHOLD: f64 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarMenuTarget {
+    Tab(u64),
+    Group(TabGroupId),
+}
+
+impl SidebarMenuTarget {
+    fn from_focus(key: sidebar::FocusKey) -> Option<Self> {
+        use sidebar::FocusKey;
+        match key {
+            FocusKey::Tab(id)
+            | FocusKey::TabMenu(id)
+            | FocusKey::CloseTab(id)
+            | FocusKey::Branch(id) => Some(Self::Tab(id)),
+            FocusKey::Group(id) | FocusKey::GroupMenu(id) => Some(Self::Group(id)),
+            FocusKey::NewTab => None,
+        }
+    }
+
+    fn row(self) -> sidebar::FocusKey {
+        match self {
+            Self::Tab(id) => sidebar::FocusKey::Tab(id),
+            Self::Group(id) => sidebar::FocusKey::Group(id),
+        }
+    }
+}
 
 /// A panel drawn over everything else, which owns the pointer and the keyboard
 /// until it is dismissed.
@@ -934,6 +1016,15 @@ enum Popup {
     /// way the address is, and what was found is the browser's answer about the
     /// document.
     Find,
+    SidebarActions {
+        at: (f64, f64),
+        target: SidebarMenuTarget,
+        page: usize,
+    },
+    RenameGroup {
+        at: (f64, f64),
+        group: TabGroupId,
+    },
 }
 
 impl Popup {
@@ -945,7 +1036,8 @@ impl Popup {
     fn scope(&self) -> Option<FocusScopeId> {
         match self {
             Self::Menu => Some(MENU_SCOPE),
-            Self::Context { .. } => Some(CONTEXT_SCOPE),
+            Self::Context { .. } | Self::SidebarActions { .. } => Some(CONTEXT_SCOPE),
+            Self::RenameGroup { .. } => Some(RENAME_GROUP_SCOPE),
             Self::Suggestions { .. } => None,
             Self::Find => Some(FIND_SCOPE),
         }
@@ -979,6 +1071,9 @@ impl Popup {
 /// The interface's own state: what is focused, where the pointer is, what is typed.
 pub struct BrowserUi {
     sidebar: Option<sidebar::Sidebar>,
+    tab_groups: Arc<Vec<TabGroup>>,
+    group_name: TextField,
+    group_name_takes_keyboard: std::cell::Cell<bool>,
     /// The address field.
     pub address: TextField,
     /// The find bar's own field: what is being looked for on the page.
@@ -1144,6 +1239,9 @@ impl BrowserUi {
             tab_runtime.mount(None, WidgetType::of::<TabStripRenderNode>(), None);
         Self {
             sidebar: None,
+            tab_groups: Arc::default(),
+            group_name: TextField::default(),
+            group_name_takes_keyboard: std::cell::Cell::new(false),
             address: TextField::default(),
             find: TextField::default(),
             find_status: FindStatus::default(),
@@ -1265,15 +1363,6 @@ impl BrowserUi {
     /// one that knows which offset the pointer is over.
     pub fn pointer_moved(&mut self, x: f64, y: f64, text: &mut TextEngine) -> UiAction {
         self.pointer = (x, y);
-        if let Some(sidebar) = &mut self.sidebar {
-            sidebar.pointer_moved(
-                self.pointer,
-                self.pointer_down || self.popup.is_some(),
-                &self.tab_places,
-                std::time::Instant::now(),
-            );
-            self.drop_sidebar_focus();
-        }
         self.rest_on_what_is_under_the_pointer();
         if self.press_origin.is_none() {
             return UiAction::None;
@@ -1292,6 +1381,7 @@ impl BrowserUi {
         match action {
             Some(UiAction::AddressHit(hit)) => self.address.hit(hit),
             Some(UiAction::FindHit(hit)) => self.find.hit(hit),
+            Some(UiAction::RenameGroupHit(hit)) => self.group_name.hit(hit),
             _ => {}
         }
         UiAction::None
@@ -1302,17 +1392,8 @@ impl BrowserUi {
         if !self.pointer_down {
             self.pointer = (-1.0, -1.0);
             self.resting = None;
-            if let Some(sidebar) = &mut self.sidebar {
-                sidebar.pointer_moved(
-                    self.pointer,
-                    false,
-                    &self.tab_places,
-                    std::time::Instant::now(),
-                );
-                self.drop_sidebar_focus();
-            }
         }
-        dirty || self.sidebar_animating()
+        dirty
     }
 
     /// The pointer moved while a tab holds it.
@@ -1331,6 +1412,23 @@ impl BrowserUi {
             drag.started = true;
         }
         let id = drag.id;
+        drag.drop_group =
+            match sidebar_target_at(self.sidebar.as_ref(), &self.described, self.pointer) {
+                Some(SidebarMenuTarget::Group(group))
+                    if self.cache.as_ref().is_some_and(|(frame, _)| {
+                        frame
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.id == id && tab.group != Some(group))
+                    }) =>
+                {
+                    Some(group)
+                }
+                _ => None,
+            };
+        if drag.drop_group.is_some() {
+            return UiAction::None;
+        }
         let places = self.tab_places.borrow();
         let extent = |rect: &Rect| {
             if self.sidebar.is_some() {
@@ -1339,7 +1437,15 @@ impl BrowserUi {
                 (rect.x, rect.width)
             }
         };
-        let at = places.iter().position(|(key, _)| *key == id);
+        let tab_index = |id| {
+            self.cache
+                .as_ref()?
+                .0
+                .tabs
+                .iter()
+                .position(|tab| tab.id == id)
+        };
+        let at = tab_index(id);
         // Where the pointer is, among the tabs as they were last drawn. Past
         // the last tab's right edge means the end of the strip, and past the
         // first tab's left edge means the start: a drag that leaves the strip
@@ -1362,6 +1468,20 @@ impl BrowserUi {
                 } else {
                     None
                 }
+            })
+            .and_then(|index| {
+                let target = tab_index(places[index].0)?;
+                if self.sidebar.is_some() {
+                    let tabs = &self.cache.as_ref()?.0.tabs;
+                    let source = &tabs[at?];
+                    let dest = &tabs[target];
+                    if (source.pinned, source.group) != (dest.pinned, dest.group)
+                        || (!source.pinned && source.opener != dest.opener)
+                    {
+                        return None;
+                    }
+                }
+                Some(target)
             });
         drop(places);
         match (at, over) {
@@ -1452,7 +1572,18 @@ impl BrowserUi {
     /// so *a caret is somewhere* is not the question, and which scope the
     /// keyboard is in is what tells them apart.
     pub fn address_focused(&self) -> bool {
-        self.focus.kind(self.focused) == Some(FocusKind::Text) && !self.find_focused()
+        self.focus.kind(self.focused) == Some(FocusKind::Text)
+            && !self.find_focused()
+            && !self.group_name_focused()
+    }
+
+    fn group_name_focused(&self) -> bool {
+        self.focus.kind(self.focused) == Some(FocusKind::Text)
+            && self.focus.scope(self.focused) == Some(RENAME_GROUP_SCOPE)
+    }
+
+    fn editing_group_name(&self) -> bool {
+        self.group_name_focused() || self.group_name_takes_keyboard.get()
     }
 
     /// Address input claimed before the next frame resolves its focus id.
@@ -1592,9 +1723,12 @@ impl BrowserUi {
     /// What the pointer should look like at `x`, `y`, if the interface claims it.
     pub fn cursor_at(&mut self, x: f64, y: f64, text: &mut TextEngine) -> Option<Cursor> {
         match self.action_at(x, y, text) {
-            Some(UiAction::Focus(_) | UiAction::AddressHit(_) | UiAction::FindHit(_)) => {
-                Some(Cursor::Text)
-            }
+            Some(
+                UiAction::Focus(_)
+                | UiAction::AddressHit(_)
+                | UiAction::FindHit(_)
+                | UiAction::RenameGroupHit(_),
+            ) => Some(Cursor::Text),
             // The sheet behind an open menu answers everywhere, and everywhere
             // is not a thing to point at: dismissing is what happens when you
             // press *nothing*, so it reads as nothing.
@@ -1666,10 +1800,9 @@ impl BrowserUi {
         if let Some(capture) = self.capture {
             let id = capture.value();
             self.drag = self
-                .tab_places
-                .borrow()
-                .iter()
-                .position(|(key, _)| *key == id)
+                .cache
+                .as_ref()
+                .and_then(|(frame, _)| frame.tabs.iter().position(|tab| tab.id == id))
                 .map(|from| TabDrag {
                     id,
                     from,
@@ -1679,9 +1812,11 @@ impl BrowserUi {
                         self.pointer.0
                     },
                     started: false,
+                    drop_group: None,
                 });
         }
 
+        let action = action.map(|action| self.apply_sidebar_action(action));
         match action {
             Some(UiAction::Focus(id)) => {
                 self.dismiss_transient();
@@ -1754,6 +1889,16 @@ impl BrowserUi {
             // Its arrows keep the keyboard where it is: a reader stepping with
             // the pointer is still typing into the field.
             Some(UiAction::FindStep(forward)) => UiAction::FindStep(forward),
+            Some(
+                action @ (UiAction::None
+                | UiAction::SetTabPinned(..)
+                | UiAction::CreateTabGroup(_)
+                | UiAction::RenameTabGroup(..)
+                | UiAction::MoveTabToGroup(..)
+                | UiAction::SetTabGroupCollapsed(..)
+                | UiAction::SetTabBranchCollapsed(..)
+                | UiAction::RemoveTabGroup(_)),
+            ) => action,
             Some(action) => {
                 if !matches!(
                     action,
@@ -1769,6 +1914,108 @@ impl BrowserUi {
                 UiAction::None
             }
         }
+    }
+
+    pub(crate) fn open_sidebar_menu(&mut self, text: &mut TextEngine) -> bool {
+        if !self.sidebar_owns_pointer() {
+            return false;
+        }
+        let target = match self.action_at(self.pointer.0, self.pointer.1, text) {
+            Some(
+                UiAction::SelectTabId(id)
+                | UiAction::CloseTabId(id)
+                | UiAction::ShowTabActions(id)
+                | UiAction::SetTabBranchCollapsed(id, _),
+            ) => Some(SidebarMenuTarget::Tab(id)),
+            Some(UiAction::SetTabGroupCollapsed(id, _) | UiAction::ShowTabGroupActions(id)) => {
+                Some(SidebarMenuTarget::Group(id))
+            }
+            _ => {
+                // A just-dismissed menu's scrim may still be in the retained
+                // tree. The clipped sidebar rows are still at the drawn bounds.
+                sidebar_target_at(self.sidebar.as_ref(), &self.described, self.pointer)
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.show_sidebar_actions(target);
+        true
+    }
+
+    fn show_sidebar_actions(&mut self, target: SidebarMenuTarget) {
+        let Some(sidebar) = &self.sidebar else {
+            return;
+        };
+        let row = self.described.iter().find(|row| {
+            row.focus.and_then(|id| sidebar.focus_key(id)) == Some(target.row())
+                && row.rect.height > 0.0
+        });
+        let (panel, _) = sidebar.frame();
+        let at = (
+            panel.width - self.theme.gap,
+            row.map_or(self.pointer.1, |row| row.rect.y),
+        );
+        self.open_popup(Popup::SidebarActions {
+            at,
+            target,
+            page: 0,
+        });
+    }
+
+    fn apply_sidebar_action(&mut self, action: UiAction) -> UiAction {
+        match action {
+            UiAction::ShowTabActions(id) => {
+                self.show_sidebar_actions(SidebarMenuTarget::Tab(id));
+            }
+            UiAction::ShowTabGroupActions(id) => {
+                self.show_sidebar_actions(SidebarMenuTarget::Group(id));
+            }
+            UiAction::PageTabGroupChoices(page) => {
+                if let Some(Popup::SidebarActions { page: current, .. }) = &mut self.popup {
+                    *current = page;
+                    // Rows now name different groups: keep the traversal in
+                    // this menu, but do not transfer the mark to another name.
+                    self.focused = None;
+                }
+            }
+            UiAction::BeginRenameTabGroup(id) => {
+                if let Some(Popup::SidebarActions { at, .. }) = self.popup
+                    && let Some(group) = self.tab_groups.iter().find(|group| group.id == id)
+                {
+                    self.group_name = TextField::new(group.name.clone());
+                    self.group_name.select_all();
+                    self.group_name_takes_keyboard.set(true);
+                    self.open_popup(Popup::RenameGroup { at, group: id });
+                }
+            }
+            UiAction::RenameGroupHit(hit) => {
+                self.focused = self.focus.last_text();
+                self.group_name.hit(hit);
+            }
+            UiAction::CommitRenameTabGroup => return self.commit_group_name(),
+            action @ (UiAction::SetTabPinned(..)
+            | UiAction::CreateTabGroup(_)
+            | UiAction::MoveTabToGroup(..)
+            | UiAction::RemoveTabGroup(_)) => {
+                self.close_popup(true);
+                return action;
+            }
+            action => return action,
+        }
+        UiAction::None
+    }
+
+    fn commit_group_name(&mut self) -> UiAction {
+        let Some(Popup::RenameGroup { group, .. }) = self.popup else {
+            return UiAction::None;
+        };
+        let name = self.group_name.text().trim().to_owned();
+        if name.is_empty() {
+            return UiAction::None;
+        }
+        self.close_popup(true);
+        UiAction::RenameTabGroup(group, name)
     }
 
     /// Open the menu behind the cogwheel, or put it away again.
@@ -1832,6 +2079,7 @@ impl BrowserUi {
             return;
         };
         let back = self.popup_return.take();
+        self.group_name_takes_keyboard.set(false);
         // Only the keyboard that was inside the popup moves. One resting
         // somewhere else — a field the reader pressed on the way out — stays
         // exactly where the press put it.
@@ -1959,15 +2207,20 @@ impl BrowserUi {
         self.popup.is_some()
     }
 
-    /// The press ended: drags stop growing selections.
-    pub fn pointer_released(&mut self) {
+    /// The press ended. A drop over another group's header changes membership.
+    pub fn pointer_released(&mut self) -> UiAction {
         self.pointer_down = false;
         self.press_origin = None;
-        // The pointer goes back to whatever is under it. A drag that got as far
-        // as moving anything has already moved it, so there is nothing to apply
-        // here — dropping is letting go, and the strip is already the answer.
         self.capture = None;
-        self.drag = None;
+        self.drag
+            .take()
+            .and_then(|drag| {
+                let group = drag.drop_group?;
+                (sidebar_target_at(self.sidebar.as_ref(), &self.described, self.pointer)
+                    == Some(SidebarMenuTarget::Group(group)))
+                .then_some(UiAction::MoveTabToGroup(drag.id, Some(group)))
+            })
+            .unwrap_or(UiAction::None)
     }
 
     /// Abandon a drag, putting the tab back where it was picked up.
@@ -2026,6 +2279,7 @@ impl BrowserUi {
             .root
             .as_mut()
             .and_then(|root| root.event(&Event::Activate, &mut cx));
+        let action = action.map(|action| self.apply_sidebar_action(action));
         match action {
             Some(UiAction::Focus(id)) => {
                 self.focused = Some(id);
@@ -2089,6 +2343,27 @@ impl BrowserUi {
 
         if key == Key::Escape && self.popup_open() {
             self.close_popup(true);
+            return UiAction::None;
+        }
+
+        if self.editing_group_name() && key != Key::Tab {
+            if key == Key::Enter {
+                return self.commit_group_name();
+            }
+            self.group_name.edit(key, modifiers, clipboard);
+            return UiAction::None;
+        }
+
+        if key == Key::Enter
+            && modifiers.shift
+            && !modifiers.is_accelerator()
+            && !self.popup_open()
+            && let Some(target) = self
+                .focused
+                .and_then(|id| self.sidebar.as_ref()?.focus_key(id))
+                .and_then(SidebarMenuTarget::from_focus)
+        {
+            self.show_sidebar_actions(target);
             return UiAction::None;
         }
 
@@ -2241,6 +2516,10 @@ impl BrowserUi {
 
     /// Handle typed text. Returns whether the interface consumed it.
     pub fn text_input(&mut self, character: char) -> bool {
+        if self.editing_group_name() {
+            self.group_name.insert(character);
+            return true;
+        }
         if self.find_focused() || self.find_wants_keyboard() {
             self.find.insert(character);
             return true;
@@ -2278,10 +2557,32 @@ impl BrowserUi {
             .is_some_and(|sidebar| sidebar.contains(self.pointer.0, self.pointer.1))
     }
 
-    pub(crate) fn sidebar_animating(&self) -> bool {
+    pub(crate) fn sidebar_width(&self, window_width: f64) -> f64 {
         self.sidebar
             .as_ref()
-            .is_some_and(sidebar::Sidebar::animating)
+            .map_or(0.0, |sidebar| sidebar.width(window_width))
+    }
+
+    pub(crate) fn sidebar_spinner_animates(&self) -> bool {
+        self.sidebar
+            .as_ref()
+            .is_none_or(sidebar::Sidebar::animated_spinner)
+    }
+
+    pub(crate) fn sidebar_hover_changed(&self, before: (f64, f64), after: (f64, f64)) -> bool {
+        self.sidebar
+            .as_ref()
+            .is_some_and(|sidebar| !sidebar.same_paint_hover(before, after))
+    }
+
+    pub(crate) fn sidebar_tab_focused(&self, id: u64) -> bool {
+        self.focused
+            .and_then(|focus| self.sidebar.as_ref()?.focus_key(focus))
+            == Some(sidebar::FocusKey::Tab(id))
+    }
+
+    pub(crate) fn set_tab_groups(&mut self, groups: Arc<Vec<TabGroup>>) {
+        self.tab_groups = groups;
     }
 
     pub(crate) fn sidebar_frame(&self) -> Option<(Rect, std::sync::Arc<DisplayList>)> {
@@ -2292,40 +2593,30 @@ impl BrowserUi {
         self.popup_open() || self.tooltip().is_some()
     }
 
-    pub(crate) fn scroll_sidebar(&mut self, delta: f64) {
-        if let Some(sidebar) = &mut self.sidebar {
-            sidebar.scroll_by(delta);
-        }
-    }
-
-    pub(crate) fn dismiss_sidebar(&mut self) -> bool {
-        let closed = self
+    pub(crate) fn scroll_sidebar(&mut self, delta: f64) -> bool {
+        let changed = self
             .sidebar
             .as_mut()
-            .is_some_and(|sidebar| sidebar.close(std::time::Instant::now()));
-        if closed {
-            self.drop_sidebar_focus();
-        }
-        closed
-    }
-
-    pub(crate) fn toggle_sidebar(&mut self) {
-        if let Some(sidebar) = &mut self.sidebar {
-            sidebar.toggle(std::time::Instant::now());
+            .is_some_and(|sidebar| sidebar.scroll_by(delta));
+        if changed {
             self.resting = None;
-            self.drop_sidebar_focus();
         }
+        changed
     }
 
-    fn drop_sidebar_focus(&mut self) {
-        if self.sidebar.as_ref().is_some_and(|sidebar| !sidebar.open())
-            && self
-                .focused
-                .is_some_and(|id| id as usize >= self.toolbar_focus_end)
-            && self.focus.scope(self.focused).is_none()
-        {
-            self.focused = None;
+    pub(crate) fn toggle_sidebar(&mut self) -> bool {
+        let width = self
+            .cache
+            .as_ref()
+            .map_or(f64::INFINITY, |(look, _)| look.width);
+        let changed = self
+            .sidebar
+            .as_mut()
+            .is_some_and(|sidebar| sidebar.toggle(width));
+        if changed {
+            self.resting = None;
         }
+        changed
     }
 
     /// Slide it by most of a screenful, which is what a chevron means.
@@ -2416,18 +2707,75 @@ impl BrowserUi {
         // frame's geometry, which is the rule every hit test here already keeps.
         self.reveal_active_tab();
 
+        let orphaned = match self.popup {
+            Some(Popup::SidebarActions {
+                target: SidebarMenuTarget::Tab(id),
+                ..
+            }) => !tabs.iter().any(|tab| tab.id == id),
+            Some(
+                Popup::SidebarActions {
+                    target: SidebarMenuTarget::Group(id),
+                    ..
+                }
+                | Popup::RenameGroup { group: id, .. },
+            ) => !self.tab_groups.iter().any(|group| group.id == id),
+            _ => false,
+        };
+        if orphaned {
+            self.close_popup(true);
+        }
+
+        let sidebar_focus = self
+            .focused
+            .and_then(|id| self.sidebar.as_ref()?.focus_key(id));
+        let return_focus = self
+            .popup_return
+            .and_then(|id| self.sidebar.as_ref()?.focus_key(id));
+        let menu_changed = matches!(self.popup, Some(Popup::SidebarActions { .. }))
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|(old, _)| old.groups != self.tab_groups || old.tabs != *tabs);
+        let popup_slot = self.focused.and_then(|id| {
+            self.focus.scope(Some(id))?;
+            id.checked_sub(
+                self.sidebar
+                    .as_ref()?
+                    .first_popup_id(self.toolbar_focus_end),
+            )
+        });
+        let focus_changed = self
+            .cache
+            .as_ref()
+            .is_none_or(|(old, _)| old.focus != self.focused);
+        let sidebar = self.sidebar.as_mut().map(|sidebar| {
+            sidebar.look(
+                Size::new(width, height),
+                self.theme.inset,
+                self.theme.control_size,
+                tabs,
+                &self.tab_groups,
+                active,
+                sidebar_focus.map(|key| (key, focus_changed)),
+            )
+        });
+        if matches!(self.popup, Some(Popup::Suggestions { .. }))
+            && let Some(sidebar) = sidebar
+            && self.cache.as_ref().is_some_and(|(previous, _)| {
+                previous.chrome_left() != sidebar.width() || previous.width != width
+            })
+        {
+            // Suggestions use the address field's last drawn rectangle.
+            self.close_popup(false);
+        }
         let mut appearance = Appearance {
             width,
-            sidebar: self.sidebar.as_mut().map(|sidebar| {
-                sidebar.look(
-                    width,
-                    height,
-                    tabs.get(active).map(|tab| tab.id),
-                    &self.tab_places,
-                    std::time::Instant::now(),
-                )
-            }),
+            sidebar,
             tabs: Arc::clone(tabs),
+            groups: Arc::clone(&self.tab_groups),
+            group_name: matches!(self.popup, Some(Popup::RenameGroup { .. }))
+                .then(|| self.group_name.clone()),
+            drop_group: self.drag.and_then(|drag| drag.drop_group),
             active,
             history,
             spinner,
@@ -2487,8 +2835,8 @@ impl BrowserUi {
                 && appearance.pointer_in_band(0.0, UI_HEIGHT).is_none()
                 && sidebar.same_paint_hover(built.pointer, pointer)
             {
-                // Row hover is already in the sidebar's look. Inside the same
-                // painted control, the pointer's exact pixel does not matter.
+                // Inside the same painted control, the pointer's exact pixel
+                // does not change the sidebar.
                 appearance.pointer = built.pointer;
             }
             if *built == appearance {
@@ -2510,19 +2858,21 @@ impl BrowserUi {
         let mut built = DisplayList::new();
         let list = &mut built;
         let theme = self.theme.clone();
+        let chrome_left = appearance.chrome_left();
+        let chrome_width = (width - chrome_left).max(0.0);
 
         // The two surfaces, painted before the tree so that everything the tree
         // draws lands on top of them. The strip is recessed and the toolbar is
         // raised, which is what lets the active tab merge downward into it.
         fill_rounded(
             list,
-            Rect::new(0.0, 0.0, width, TAB_STRIP_HEIGHT),
+            Rect::new(chrome_left, 0.0, chrome_width, TAB_STRIP_HEIGHT),
             theme.surface,
             0.0,
         );
         fill_rounded(
             list,
-            Rect::new(0.0, TAB_STRIP_HEIGHT, width, TOOLBAR_HEIGHT),
+            Rect::new(chrome_left, TAB_STRIP_HEIGHT, chrome_width, TOOLBAR_HEIGHT),
             theme.raised,
             0.0,
         );
@@ -2532,22 +2882,45 @@ impl BrowserUi {
         // testing have to reach it there.
         let surface = Size::new(width, height.max(UI_HEIGHT));
         let mut cx = self.cx(text);
-        let sidebar_panel =
-            self.sidebar
-                .as_ref()
-                .zip(appearance.sidebar)
-                .and_then(|(sidebar, look)| {
-                    sidebar.panel(
-                        look,
-                        tabs,
-                        active,
-                        spinner,
-                        &self.focus,
-                        &mut cx,
-                        &self.tab_places,
-                    )
-                });
-        let mut root = self.build(&mut cx, sidebar_panel);
+        let sidebar_panel = self
+            .sidebar
+            .as_ref()
+            .zip(appearance.sidebar)
+            .map(|(sidebar, look)| {
+                sidebar.panel(
+                    look,
+                    tabs,
+                    &self.tab_groups,
+                    appearance.drop_group,
+                    active,
+                    spinner,
+                    &self.focus,
+                    &mut cx,
+                    &self.tab_places,
+                    self.tab_tree.widget(),
+                )
+            });
+        if let Some(sidebar) = &self.sidebar {
+            if let Some(key) = sidebar_focus {
+                self.focused = sidebar.focus_id(key);
+            } else if let Some(slot) = popup_slot {
+                self.focused =
+                    (!menu_changed).then(|| sidebar.first_popup_id(self.toolbar_focus_end) + slot);
+            }
+            if let Some(key) = return_focus {
+                self.popup_return = sidebar.focus_id(key);
+            }
+            cx.focus = self.focused;
+            appearance.focus = self.focused;
+        }
+        let mut root = self.build(
+            &mut cx,
+            sidebar_panel,
+            chrome_left,
+            chrome_width,
+            &appearance,
+            height,
+        );
         root.measure(surface, &mut cx);
         root.place(Rect::new(0.0, 0.0, surface.width, surface.height), &mut cx);
         root.draw(&mut cx, list);
@@ -2571,9 +2944,9 @@ impl BrowserUi {
             &theme,
             list,
             Rect::new(
-                0.0,
+                chrome_left,
                 UI_HEIGHT - theme.hairline_width,
-                width,
+                chrome_width,
                 theme.hairline_width,
             ),
         );
@@ -2640,17 +3013,26 @@ impl BrowserUi {
         };
         let tab_pointer_changed = pointer_changed(0.0, TAB_STRIP_HEIGHT);
         let toolbar_pointer_changed = pointer_changed(TAB_STRIP_HEIGHT, UI_HEIGHT);
-        let tab_appearance = TabAppearance {
-            width: appearance.width,
-            tabs: appearance.tabs.clone(),
-            active: appearance.active,
-            spinner: appearance.spinner,
-            focus: appearance.focus,
-            tab_scroll: appearance.tab_scroll,
-            title_opacity: appearance.sidebar.map_or(1.0, sidebar::Look::title_opacity),
-        };
+        let tab_appearance =
+            TabAppearance {
+                width: appearance.width,
+                tabs: appearance.tabs.clone(),
+                active: appearance.active,
+                spinner: appearance.spinner,
+                focus: appearance.focus,
+                tab_scroll: appearance.tab_scroll,
+                sidebar_toggle: self.sidebar.as_ref().zip(appearance.sidebar).map(
+                    |(sidebar, look)| {
+                        (
+                            sidebar.toggle_label(appearance.width),
+                            sidebar.can_toggle(appearance.width),
+                            look.compact(),
+                        )
+                    },
+                ),
+            };
         let toolbar_appearance = ToolbarAppearance {
-            width: appearance.width,
+            width: appearance.width - appearance.chrome_left(),
             history: appearance.history,
             loading: appearance.spinner.is_some(),
             address: Arc::clone(&appearance.address),
@@ -2684,6 +3066,8 @@ impl BrowserUi {
                 }
                 if old.is_none_or(|old| old.title != tab.title || old.loading != tab.loading)
                     || previous.is_some_and(|state| state.focus != appearance.focus)
+                    || previous
+                        .is_some_and(|state| state.sidebar_toggle != tab_appearance.sidebar_toggle)
                     || previous_active != current_active
                         && (previous_active == Some(tab.id) || current_active == Some(tab.id))
                     || previous.is_some_and(|state| state.spinner != spinner)
@@ -2725,15 +3109,8 @@ impl BrowserUi {
             let theme = self.theme.clone();
             let focus = self.focus.clone();
             let mut cx = self.cx(text);
-            let child = if self.sidebar.is_some() {
-                sidebar_header(
-                    &theme,
-                    &focus,
-                    &mut cx,
-                    appearance.width,
-                    tabs.get(active),
-                    tab_appearance.title_opacity,
-                )
+            let child = if let Some((toggle, enabled, compact)) = tab_appearance.sidebar_toggle {
+                sidebar_header(&theme, &focus, toggle, enabled, compact)
             } else {
                 tab_strip(
                     &theme,
@@ -2808,9 +3185,37 @@ impl BrowserUi {
     }
 
     /// Build the short-lived parent around two persistent migration boundaries.
-    fn build(&self, cx: &mut Cx, sidebar: Option<Child<UiAction>>) -> Child<UiAction> {
+    fn build(
+        &self,
+        cx: &mut Cx,
+        sidebar: Option<Child<UiAction>>,
+        chrome_left: f64,
+        chrome_width: f64,
+        appearance: &Appearance,
+        height: f64,
+    ) -> Child<UiAction> {
         let theme = self.theme.clone();
         let focus = self.focus.clone();
+        let top: Child<UiAction> = if sidebar.is_some() {
+            let title = appearance
+                .tabs
+                .get(appearance.active)
+                .map_or("", |tab| tab.title.as_str());
+            let title = controls::elide(
+                cx,
+                title,
+                (chrome_width - 2.0 * theme.inset).max(0.0),
+                theme.font_size,
+                Elide::End,
+            );
+            Box::new(Align::centre(Box::new(Label::new(
+                title,
+                theme.font_size,
+                theme.ink_dim,
+            ))))
+        } else {
+            self.tab_tree.widget()
+        };
         // A column with an empty flexible tail rather than an aligner: an
         // aligner would shrink the interface to what it measured, and what the
         // toolbar measures is its buttons — not the window it has to span.
@@ -2822,7 +3227,7 @@ impl BrowserUi {
                     Box::new(Stack::column(
                         0.0,
                         vec![
-                            Box::new(Fixed::height(TAB_STRIP_HEIGHT, self.tab_tree.widget())),
+                            Box::new(Fixed::height(TAB_STRIP_HEIGHT, top)),
                             Box::new(Fixed::height(TOOLBAR_HEIGHT, self.toolbar_tree.widget())),
                         ],
                     )),
@@ -2835,7 +3240,14 @@ impl BrowserUi {
         ));
 
         let rows = if let Some(sidebar) = sidebar {
-            Box::new(crate::widget::Overlay::new(vec![rows, sidebar])) as Child<UiAction>
+            let right = Box::new(Stack::row(
+                0.0,
+                vec![
+                    Box::new(crate::widget::Gap::new(chrome_left, 0.0)),
+                    Box::new(crate::widget::Flex::new(1.0, rows)),
+                ],
+            ));
+            Box::new(crate::widget::Overlay::new(vec![right, sidebar])) as Child<UiAction>
         } else {
             rows
         };
@@ -2911,6 +3323,18 @@ impl BrowserUi {
             // At the pointer, and flipped back onto the window at an edge: a
             // menu asked for near the bottom right belongs above and to the
             // left of the press, not half off the window.
+            Popup::SidebarActions { at, target, page } => Box::new(
+                crate::widget::Anchored::at(
+                    at.0,
+                    at.1,
+                    reported(sidebar_menu(cx, &focus, appearance, *target, *page, height)),
+                )
+                .flipped(),
+            ),
+            Popup::RenameGroup { at, .. } => Box::new(
+                crate::widget::Anchored::at(at.0, at.1, reported(self.rename_group_panel(&focus)))
+                    .flipped(),
+            ),
             Popup::Context { at, rows } => Box::new(
                 crate::widget::Anchored::at(
                     at.0,
@@ -2934,61 +3358,88 @@ impl BrowserUi {
         layers.push(panel);
         Box::new(crate::widget::Overlay::new(layers))
     }
+
+    fn rename_group_panel(&self, focus: &Focus) -> Child<UiAction> {
+        let theme = &self.theme;
+        let field_id = focus.claim_text(true);
+        let focused = if self.group_name_takes_keyboard.replace(false) {
+            self.focus_granted.set(Some(field_id));
+            true
+        } else {
+            self.focused == Some(field_id)
+        };
+        let field = &self.group_name;
+        controls::menu_panel(
+            theme,
+            250.0,
+            vec![
+                controls::menu_heading(theme, "Rename group"),
+                Box::new(Fixed::height(
+                    theme.control_height,
+                    TextInput::new(
+                        FieldView {
+                            text: field.text().to_owned(),
+                            caret: focused.then(|| field.caret()),
+                            selection: focused.then(|| field.selection()).flatten(),
+                            placeholder: "Group name".to_owned(),
+                        },
+                        UiAction::RenameGroupHit,
+                    )
+                    .focus(field_id)
+                    .face(theme.surface)
+                    .into_widget(theme),
+                )),
+                controls::button(
+                    theme,
+                    focus,
+                    UiAction::CommitRenameTabGroup,
+                    "Save",
+                    controls::Emphasis::Primary,
+                    !field.text().trim().is_empty(),
+                ),
+            ],
+        )
+    }
 }
 
-/// The strip of tabs, and the button that opens another.
-///
-/// Tabs shrink to share the strip, down to a floor. Past that floor they no
-/// longer shrink — a tab narrower than its own close cross is a tab that cannot
-/// be read or shut — and the strip slides instead, with a chevron at whichever
-/// end still has tabs beyond it. A tab you have opened is a tab you can reach.
 fn sidebar_header(
     theme: &Theme,
     focus: &Focus,
-    cx: &mut Cx,
-    width: f64,
-    active: Option<&TabLabel>,
-    opacity: f32,
+    toggle_label: &str,
+    toggle_enabled: bool,
+    compact: bool,
 ) -> Child<UiAction> {
     let toggle = controls::icon_button(
         theme,
         focus,
         UiAction::ToggleSidebar,
-        true,
-        "Toggle tabs",
+        toggle_enabled,
+        toggle_label,
         icon::sidebar,
     );
-    let title = active.map_or("", |tab| tab.title.as_str());
-    let title = controls::elide(
-        cx,
-        title,
-        (width - 112.0).max(0.0),
-        theme.font_size,
-        Elide::End,
-    );
-    let new = controls::icon_button(theme, focus, UiAction::NewTab, true, "New tab", icon::plus);
-    let mut title_color = theme.ink_dim;
-    title_color.components[3] *= opacity;
-    Box::new(Padding::new(
-        Insets::symmetric(theme.inset, 3.0),
-        Box::new(Stack::row(
-            theme.gap,
-            vec![
-                toggle,
-                Box::new(crate::widget::Flex::new(
-                    1.0,
-                    Box::new(Align::centre(Box::new(Label::new(
-                        title,
+    if compact {
+        return Box::new(Align::centre(toggle));
+    }
+    Box::new(Stack::row(
+        theme.gap,
+        vec![
+            Box::new(crate::widget::Flex::new(
+                1.0,
+                Box::new(Padding::new(
+                    Insets::symmetric(theme.inset, 0.0),
+                    Box::new(Align::left(Box::new(Label::new(
+                        "Tabs",
                         theme.font_size,
-                        title_color,
+                        theme.ink_dim,
                     )))),
                 )),
-                new,
-            ],
-        )),
+            )),
+            Box::new(Align::centre(toggle)),
+        ],
     ))
 }
 
+/// The horizontal strip used by the synchronous browser.
 #[allow(clippy::too_many_arguments)]
 fn tab_strip(
     theme: &Theme,
@@ -3041,16 +3492,7 @@ fn tab_strip(
     // builds and only those.
     places.borrow_mut().clear();
     for (index, label) in tabs.iter().enumerate() {
-        let one = tab(
-            theme,
-            focus,
-            cx,
-            label,
-            index == active,
-            each,
-            spinner,
-            None,
-        );
+        let one = tab(theme, focus, cx, label, index == active, each, spinner);
         // Every tab reports where it landed, which is what a drag reads to ask
         // which tab the pointer is over.
         let one: Child<UiAction> = Box::new(crate::widget::Track::new(
@@ -3183,7 +3625,7 @@ fn chevron_button(theme: &Theme, focus: &Focus, forward: bool, enabled: bool) ->
 /// The menu behind the cogwheel: everything the browser is, as opposed to
 /// everything a page is.
 fn menu(theme: &Theme, focus: &Focus, bookmark: Bookmarked, zoom: f32) -> Child<UiAction> {
-    use SystemPage::{About, Bookmarks, Downloads, History, Settings};
+    use SystemPage::{About, Automation, Bookmarks, Downloads, History, Settings};
 
     let row = |page: SystemPage,
                mark: fn(&mut DisplayList, Rect, otlyra_gfx::peniko::Color),
@@ -3250,6 +3692,7 @@ fn menu(theme: &Theme, focus: &Focus, bookmark: Bookmarked, zoom: f32) -> Child<
                 Some("⌥⌘I"),
             ),
             controls::divider(theme),
+            row(Automation, icon::page, None),
             row(About, icon::info, None),
         ],
     )
@@ -3277,6 +3720,111 @@ fn context_menu(theme: &Theme, focus: &Focus, rows: &[ContextRow]) -> Child<UiAc
         })
         .collect();
     controls::menu_panel(theme, 236.0, built)
+}
+
+fn sidebar_target_at(
+    sidebar: Option<&sidebar::Sidebar>,
+    described: &[Described],
+    point: (f64, f64),
+) -> Option<SidebarMenuTarget> {
+    let sidebar = sidebar?;
+    if !sidebar.contains(point.0, point.1) {
+        return None;
+    }
+    described.iter().find_map(|row| {
+        if row.rect.width <= 0.0 || row.rect.height <= 0.0 || !row.rect.contains(point.0, point.1) {
+            return None;
+        }
+        SidebarMenuTarget::from_focus(sidebar.focus_key(row.focus?)?)
+    })
+}
+
+fn sidebar_menu(
+    cx: &mut Cx,
+    focus: &Focus,
+    appearance: &Appearance,
+    target: SidebarMenuTarget,
+    page: usize,
+    height: f64,
+) -> Child<UiAction> {
+    const WIDTH: f64 = 244.0;
+    let theme = cx.theme.clone();
+    let item =
+        |action, label: String, mark: fn(&mut DisplayList, Rect, otlyra_gfx::peniko::Color)| {
+            controls::menu_item(&theme, focus, action, true, mark, label, None)
+        };
+    let mut rows = Vec::new();
+    match target {
+        SidebarMenuTarget::Tab(id) => {
+            if let Some(tab) = appearance.tabs.iter().find(|tab| tab.id == id) {
+                rows.push(item(
+                    UiAction::SetTabPinned(id, !tab.pinned),
+                    if tab.pinned { "Unpin tab" } else { "Pin tab" }.into(),
+                    icon::pin,
+                ));
+                rows.push(item(
+                    UiAction::CreateTabGroup(id),
+                    "New group".into(),
+                    icon::plus,
+                ));
+                if tab.group.is_some() {
+                    rows.push(item(
+                        UiAction::MoveTabToGroup(id, None),
+                        "Remove from group".into(),
+                        icon::cross,
+                    ));
+                }
+                let targets: Vec<_> = appearance
+                    .groups
+                    .iter()
+                    .filter(|group| Some(group.id) != tab.group)
+                    .collect();
+                if !targets.is_empty() {
+                    rows.push(controls::divider(&theme));
+                    // A tall menu cannot be anchored into a short window.
+                    // Give group choices a bounded set of keyboard targets.
+                    let per_page = (((height - 180.0) / 31.0) as usize).clamp(1, 7);
+                    let last = (targets.len() - 1) / per_page;
+                    let page = page.min(last);
+                    for group in targets.into_iter().skip(page * per_page).take(per_page) {
+                        let label = controls::elide(
+                            cx,
+                            &format!("Move to {}", group.name),
+                            WIDTH - 60.0,
+                            theme.font_size,
+                            Elide::End,
+                        );
+                        rows.push(item(
+                            UiAction::MoveTabToGroup(id, Some(group.id)),
+                            label,
+                            icon::page,
+                        ));
+                    }
+                    if last > 0 {
+                        let next = if page < last { page + 1 } else { 0 };
+                        rows.push(item(
+                            UiAction::PageTabGroupChoices(next),
+                            format!("More groups · {}/{}", page + 1, last + 1),
+                            icon::ellipsis,
+                        ));
+                    }
+                }
+            }
+        }
+        SidebarMenuTarget::Group(id) => {
+            rows.push(item(
+                UiAction::BeginRenameTabGroup(id),
+                "Rename group".into(),
+                icon::page,
+            ));
+            rows.push(item(
+                UiAction::RemoveTabGroup(id),
+                "Remove group".into(),
+                icon::cross,
+            ));
+        }
+    }
+    controls::menu_panel(&theme, WIDTH, rows)
 }
 
 /// What the omnibox offers under what has been typed.
@@ -3505,7 +4053,6 @@ fn separator(theme: &Theme) -> Child<UiAction> {
 }
 
 /// One tab: a mark, a title, and a cross.
-#[allow(clippy::too_many_arguments)]
 fn tab(
     theme: &Theme,
     focus: &Focus,
@@ -3514,34 +4061,17 @@ fn tab(
     active: bool,
     width: f64,
     spinner: Option<f32>,
-    sidebar: Option<(f32, f32)>,
 ) -> Child<UiAction> {
     // The tab itself before the cross inside it, so Tab reaches a tab and then
     // the way to close it, which is the order they are read in.
     let id = focus.claim(true);
-    let face = if let Some((selection, hover)) = sidebar {
-        let (mut color, alpha) = if selection > hover {
-            (theme.selection, selection)
-        } else {
-            (theme.hover, hover)
-        };
-        color.components[3] *= alpha;
-        color
-    } else if active {
-        theme.raised
-    } else {
-        Theme::CLEAR
-    };
+    let face = if active { theme.raised } else { Theme::CLEAR };
     let ink = if active { theme.ink } else { theme.ink_dim };
 
     // A loading tab turns where a still one has a dot, so the strip says which
     // of several tabs is the one still working.
     let phase = spinner.filter(|_| label.loading);
-    let mark_ink = if label.loading || active && sidebar.is_some() {
-        theme.accent
-    } else {
-        ink
-    };
+    let mark_ink = if label.loading { theme.accent } else { ink };
     let mark = Box::new(Align::centre(Box::new(Painted::new(
         14.0,
         14.0,
@@ -3587,19 +4117,13 @@ fn tab(
         face,
         // The two bottom corners are square so the active tab runs into the
         // toolbar beneath it rather than sitting on it.
-        if sidebar.is_some() {
-            (theme.radius, theme.radius, theme.radius, theme.radius)
-        } else {
-            (theme.radius_tab, theme.radius_tab, 0.0, 0.0)
-        },
+        (theme.radius_tab, theme.radius_tab, 0.0, 0.0),
         Box::new(Padding::new(
             Insets::symmetric(theme.gap * 1.5, 0.0),
             Box::new(row),
         )),
     );
-    if sidebar.is_some() {
-        background = background.on_press(theme.press);
-    } else if !active {
+    if !active {
         background = background.on_hover(theme.hover);
     }
 
@@ -3829,17 +4353,21 @@ mod tests {
                 id: index as u64 + 1,
                 title: format!("Tab {index}"),
                 loading: false,
+                pinned: false,
+                group: None,
+                opener: None,
+                branch_collapsed: false,
             })
             .collect()
     }
 
     #[test]
-    fn drawer_tabs_use_the_visible_geometry_and_leave_chrome_cached_when_hidden() {
+    fn sidebar_tabs_use_the_visible_geometry_in_both_modes() {
         let mut text = TextEngine::new();
         let mut ui = BrowserUi::new();
         ui.enable_sidebar(true);
         let labels = labels(3);
-        let first = ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
+        ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
         let row = ui
             .describe()
             .into_iter()
@@ -3853,15 +4381,85 @@ mod tests {
             Some(UiAction::SelectTabId(2))
         );
 
-        assert!(ui.dismiss_sidebar());
-        let hidden = ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
-        assert_eq!(ui.sidebar_frame().unwrap().0, Rect::ZERO);
+        assert!(ui.toggle_sidebar());
+        ui.build_display_list(900.0, 600.0, &labels, 0, (true, true), None, &mut text);
+        assert_eq!(ui.sidebar_frame().unwrap().0.width, 52.0);
         assert_eq!(ui.action_at(point.0, point.1, &mut text), None);
-        assert!(std::sync::Arc::ptr_eq(&first, &hidden));
+        assert_eq!(
+            ui.action_at(26.0, point.1, &mut text),
+            Some(UiAction::SelectTabId(2))
+        );
     }
 
     #[test]
-    fn moving_across_a_drawer_row_reuses_its_paint_until_the_close_button() {
+    fn sidebar_owns_the_left_edge_from_top_to_bottom() {
+        let mut text = TextEngine::new();
+        let mut ui = BrowserUi::new();
+        ui.enable_sidebar(true);
+        let tabs = labels(3);
+
+        for (width, toggle) in [(248.0, "Collapse tabs"), (52.0, "Expand tabs")] {
+            ui.build_display_list(900.0, 600.0, &tabs, 0, (true, true), None, &mut text);
+            assert_eq!(
+                ui.sidebar_frame().unwrap().0,
+                Rect::new(0.0, 0.0, width, 600.0)
+            );
+
+            let rect = |name| {
+                ui.descriptions()
+                    .iter()
+                    .find(|node| node.label == name)
+                    .unwrap()
+                    .rect
+            };
+            let toggle = rect(toggle);
+            let back = rect("Back");
+            let new_tab = rect("New tab");
+            assert!(toggle.x + toggle.width <= width && toggle.y < TAB_STRIP_HEIGHT);
+            assert!(new_tab.x + new_tab.width <= width && new_tab.y < UI_HEIGHT);
+            assert!(back.x >= width && ui.address_rect.x >= width);
+            assert_eq!(
+                ui.action_at(
+                    back.x + back.width / 2.0,
+                    back.y + back.height / 2.0,
+                    &mut text
+                ),
+                Some(UiAction::Back)
+            );
+            assert_eq!(
+                ui.action_at(
+                    toggle.x + toggle.width / 2.0,
+                    toggle.y + toggle.height / 2.0,
+                    &mut text
+                ),
+                Some(UiAction::ToggleSidebar)
+            );
+            assert!(ui.toggle_sidebar());
+        }
+    }
+
+    #[test]
+    fn sidebar_mode_change_retires_suggestions_anchored_to_the_old_address_field() {
+        let mut text = TextEngine::new();
+        let mut ui = BrowserUi::new();
+        ui.enable_sidebar(true);
+        let tabs = labels(3);
+        ui.focus_address();
+        ui.build_display_list(900.0, 600.0, &tabs, 0, (true, true), None, &mut text);
+        ui.set_suggestions(vec![Suggestion {
+            title: "Test page".into(),
+            url: "https://example.test/".into(),
+            kept: false,
+        }]);
+        assert!(ui.popup_open());
+        assert!(ui.toggle_sidebar());
+        ui.build_display_list(900.0, 600.0, &tabs, 0, (true, true), None, &mut text);
+        assert!(!ui.popup_open());
+        assert!(ui.address_focused());
+    }
+
+    #[test]
+    fn moving_across_a_sidebar_row_reuses_its_paint_until_the_close_button() {
         let mut text = TextEngine::new();
         let mut ui = BrowserUi::new();
         ui.enable_sidebar(true);
@@ -3894,6 +4492,336 @@ mod tests {
         assert!(Arc::ptr_eq(&hovered, &paint(&mut ui, &mut text)));
         ui.pointer_moved(close.x + close.width / 2.0, y, &mut text);
         assert!(!Arc::ptr_eq(&hovered, &paint(&mut ui, &mut text)));
+    }
+
+    fn organize(
+        ui: &mut BrowserUi,
+        text: &mut TextEngine,
+        tabs: &[TabLabel],
+        active: usize,
+        width: f64,
+    ) {
+        ui.build_display_list(width, 600.0, tabs, active, (true, true), None, text);
+    }
+
+    fn chapter(id: u64, name: &str, collapsed: bool) -> TabGroup {
+        TabGroup {
+            id: TabGroupId(id),
+            name: name.into(),
+            collapsed,
+        }
+    }
+
+    fn named<'a>(ui: &'a BrowserUi, label: &str) -> &'a Described {
+        ui.descriptions()
+            .iter()
+            .find(|node| node.label == label)
+            .unwrap()
+    }
+
+    fn activate_named(ui: &mut BrowserUi, text: &mut TextEngine, label: &str) -> UiAction {
+        let index = ui
+            .descriptions()
+            .iter()
+            .position(|node| node.label == label)
+            .unwrap();
+        ui.activate_described(index, text)
+    }
+
+    #[test]
+    fn sidebar_group_collapse_keeps_the_active_tab_and_rehomes_hidden_focus() {
+        let mut ui = BrowserUi::new();
+        let mut text = TextEngine::isolated();
+        let mut tabs = labels(4);
+        let group = chapter(42, "Reading", false);
+        tabs[0].pinned = true;
+        for tab in &mut tabs[1..3] {
+            tab.pinned = true;
+            tab.group = Some(group.id);
+        }
+        ui.enable_sidebar(true);
+        ui.set_tab_groups(Arc::new(vec![group.clone()]));
+        organize(&mut ui, &mut text, &tabs, 2, 900.0);
+        let pinned = named(&ui, "Pinned: Tab 0").rect;
+        let heading = named(&ui, &group.name).rect;
+        let grouped = named(&ui, "Pinned: Tab 1").rect;
+        let ordinary = named(&ui, "Tab 3").rect;
+        assert!(pinned.y < heading.y && heading.y < grouped.y && grouped.y < ordinary.y);
+        assert!(grouped.x > pinned.x);
+        assert_eq!(named(&ui, &group.name).value.as_deref(), Some("expanded"));
+        assert_eq!(
+            ui.action_at(heading.x + 20.0, heading.y + 17.0, &mut text),
+            Some(UiAction::SetTabGroupCollapsed(group.id, true))
+        );
+
+        ui.focused = named(&ui, "Pinned: Tab 1").focus;
+        ui.set_tab_groups(Arc::new(vec![TabGroup {
+            collapsed: true,
+            ..group.clone()
+        }]));
+        organize(&mut ui, &mut text, &tabs, 2, 900.0);
+        assert!(
+            !ui.descriptions()
+                .iter()
+                .any(|node| node.label == "Pinned: Tab 1")
+        );
+        assert_eq!(ui.focused(), named(&ui, &group.name).focus);
+        assert_eq!(named(&ui, &group.name).value.as_deref(), Some("collapsed"));
+        assert_eq!(
+            named(&ui, "Pinned: Tab 2").value.as_deref(),
+            Some("selected")
+        );
+        assert_eq!(named(&ui, "Pinned: Tab 2").rect.height, 34.0);
+        assert_eq!(
+            ui.tab_places()
+                .borrow()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+
+        let mut clipboard = crate::clipboard::InMemory::default();
+        for expected in ["Group actions", "Pinned: Tab 2"] {
+            assert_eq!(
+                ui.key_pressed(Key::Tab, Modifiers::default(), &mut text, &mut clipboard),
+                UiAction::None
+            );
+            assert_eq!(ui.focused(), named(&ui, expected).focus);
+        }
+    }
+
+    #[test]
+    fn sidebar_menu_organizes_and_renames_without_reusing_the_address_field() {
+        let mut ui = BrowserUi::new();
+        let mut text = TextEngine::isolated();
+        let mut tabs = labels(2);
+        let group = chapter(9, "Reading", false);
+        tabs[0].pinned = true;
+        tabs[0].group = Some(group.id);
+        ui.enable_sidebar(true);
+        ui.set_tab_groups(Arc::new(vec![group.clone()]));
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+
+        let row = named(&ui, "Tab 1").rect;
+        ui.pointer_moved(row.x + 32.0, row.y + 17.0, &mut text);
+        assert!(ui.open_sidebar_menu(&mut text));
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        assert_eq!(
+            activate_named(&mut ui, &mut text, "Pin tab"),
+            UiAction::SetTabPinned(2, true)
+        );
+        assert!(!ui.popup_open());
+
+        ui.focused = named(&ui, "Tab 1").focus;
+        let mut clipboard = crate::clipboard::InMemory::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        ui.key_pressed(Key::Enter, shift, &mut text, &mut clipboard);
+        organize(&mut ui, &mut text, &tabs, 1, 500.0);
+        assert_eq!(
+            activate_named(&mut ui, &mut text, "Move to Reading"),
+            UiAction::MoveTabToGroup(2, Some(group.id))
+        );
+        assert_eq!(ui.focused(), named(&ui, "Tab 1").focus);
+
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        assert_eq!(
+            activate_named(&mut ui, &mut text, "Group actions"),
+            UiAction::None
+        );
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        assert_eq!(
+            activate_named(&mut ui, &mut text, "Rename group"),
+            UiAction::None
+        );
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        assert!(!ui.address_focused());
+        for c in " Notes ".chars() {
+            assert!(ui.text_input(c));
+        }
+        assert_eq!(
+            ui.key_pressed(Key::Enter, Modifiers::default(), &mut text, &mut clipboard),
+            UiAction::RenameTabGroup(group.id, "Notes".to_owned())
+        );
+        assert_eq!(ui.address.text(), "");
+        assert_eq!(ui.focused(), named(&ui, "Group actions").focus);
+    }
+
+    #[test]
+    fn sidebar_drop_on_a_collapsed_group_only_applies_on_release() {
+        let mut ui = BrowserUi::new();
+        let mut text = TextEngine::isolated();
+        let mut tabs = labels(2);
+        let group = chapter(5, "Reading", true);
+        tabs[0].pinned = true;
+        tabs[0].group = Some(group.id);
+        ui.enable_sidebar(true);
+        ui.set_tab_groups(Arc::new(vec![group.clone()]));
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        let source = named(&ui, "Tab 1").rect;
+        let header = named(&ui, &group.name).rect;
+        let x = header.x + 44.0;
+        ui.pointer_moved(x, source.y + 17.0, &mut text);
+        assert_eq!(ui.pointer_pressed(&mut text, 1), UiAction::SelectTabId(2));
+        assert_eq!(
+            ui.pointer_moved(x, header.y + 17.0, &mut text),
+            UiAction::None
+        );
+        assert_eq!(
+            ui.pointer_released(),
+            UiAction::MoveTabToGroup(2, Some(group.id))
+        );
+
+        ui.pointer_moved(x, source.y + 17.0, &mut text);
+        assert_eq!(ui.pointer_pressed(&mut text, 1), UiAction::SelectTabId(2));
+        ui.pointer_moved(x, header.y + 17.0, &mut text);
+        ui.pointer_moved(600.0, header.y + 17.0, &mut text);
+        assert_eq!(ui.pointer_released(), UiAction::None);
+    }
+
+    #[test]
+    fn sidebar_tree_keeps_only_the_active_path_under_a_collapsed_branch_in_both_modes() {
+        for width in [900.0, 500.0] {
+            let mut ui = BrowserUi::new();
+            let mut text = TextEngine::isolated();
+            let mut tabs = labels(7);
+            tabs[1].opener = Some(1);
+            tabs[2].opener = Some(2);
+            tabs[3].opener = Some(2);
+            tabs[4].opener = Some(1);
+            tabs[6].opener = Some(6);
+            ui.enable_sidebar(true);
+            organize(&mut ui, &mut text, &tabs, 2, width);
+
+            let parent = named(&ui, "Tab 0").rect;
+            let child = named(&ui, "Tab 1").rect;
+            let grandchild = named(&ui, "Tab 2").rect;
+            let arrow = named(&ui, "Collapse branch: Tab 0").rect;
+            assert!(parent.x < child.x && child.x < grandchild.x);
+            assert!(parent.y < child.y && child.y < grandchild.y);
+            assert!(parent.width > child.width && grandchild.width > 0.0);
+            assert_eq!(
+                ui.action_at(parent.x + parent.width / 2.0, parent.y + 17.0, &mut text),
+                Some(UiAction::SelectTabId(1))
+            );
+            ui.pointer_moved(
+                arrow.x + arrow.width / 2.0,
+                arrow.y + arrow.height / 2.0,
+                &mut text,
+            );
+            assert_eq!(
+                ui.pointer_pressed(&mut text, 1),
+                UiAction::SetTabBranchCollapsed(1, true)
+            );
+            let other_root = named(&ui, "Tab 5").rect;
+            assert_eq!(
+                ui.pointer_moved(
+                    parent.x + parent.width / 2.0,
+                    other_root.y + 17.0,
+                    &mut text
+                ),
+                UiAction::None,
+            );
+            assert_eq!(ui.pointer_released(), UiAction::None);
+
+            ui.focused = named(&ui, "Tab 3").focus;
+            tabs[0].branch_collapsed = true;
+            organize(&mut ui, &mut text, &tabs, 2, width);
+            assert_eq!(ui.focused(), named(&ui, "Tab 1").focus);
+            let visible: Vec<_> = ui
+                .descriptions()
+                .iter()
+                .filter(|node| node.role == Role::Tab)
+                .map(|node| node.label.as_str())
+                .collect();
+            assert_eq!(visible, ["Tab 0", "Tab 1", "Tab 2", "Tab 5", "Tab 6"]);
+            assert_eq!(named(&ui, "Tab 2").value.as_deref(), Some("selected"));
+            assert_eq!(
+                named(&ui, "Expand branch: Tab 0").value.as_deref(),
+                Some("collapsed")
+            );
+
+            let mut clipboard = crate::clipboard::InMemory::default();
+            ui.key_pressed(Key::Tab, Modifiers::default(), &mut text, &mut clipboard);
+            assert_eq!(ui.focused(), named(&ui, "Collapse branch: Tab 1").focus);
+
+            organize(&mut ui, &mut text, &tabs, 5, width);
+            assert_eq!(ui.focused(), named(&ui, "Tab 0").focus);
+            assert_eq!(
+                ui.tab_places()
+                    .borrow()
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                vec![1, 6, 7]
+            );
+            assert_eq!(
+                activate_named(&mut ui, &mut text, "Expand branch: Tab 0"),
+                UiAction::SetTabBranchCollapsed(1, false)
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_tree_caps_indent_and_keeps_pinned_groups_outside_the_tree() {
+        for width in [900.0, 500.0] {
+            let mut ui = BrowserUi::new();
+            let mut text = TextEngine::isolated();
+            let mut tabs = labels(8);
+            let group = chapter(9, "Reading", false);
+            tabs[0].pinned = true;
+            tabs[1].pinned = true;
+            tabs[1].group = Some(group.id);
+            tabs[1].opener = Some(tabs[0].id);
+            for (index, tab) in tabs.iter_mut().enumerate().skip(2) {
+                tab.opener = Some(index as u64);
+            }
+            ui.enable_sidebar(true);
+            ui.set_tab_groups(Arc::new(vec![group]));
+            organize(&mut ui, &mut text, &tabs, 7, width);
+            assert!(
+                !ui.descriptions()
+                    .iter()
+                    .any(|node| node.label == "Collapse branch: Tab 0"
+                        || node.label == "Collapse branch: Tab 1")
+            );
+            assert_eq!(
+                named(&ui, "Collapse branch: Tab 2").value.as_deref(),
+                Some("expanded")
+            );
+            let root = named(&ui, "Tab 2").rect;
+            let nested = named(&ui, "Tab 6").rect;
+            let deepest = named(&ui, "Tab 7").rect;
+            assert!(nested.x > root.x && deepest.x == nested.x && deepest.width > 0.0);
+        }
+    }
+
+    #[test]
+    fn sidebar_tree_only_reorders_sibling_tabs() {
+        let mut ui = BrowserUi::new();
+        let mut text = TextEngine::isolated();
+        let mut tabs = labels(5);
+        tabs[1].opener = Some(1);
+        tabs[2].opener = Some(2);
+        tabs[3].opener = Some(1);
+        ui.enable_sidebar(true);
+        organize(&mut ui, &mut text, &tabs, 1, 900.0);
+        let source = named(&ui, "Tab 1").rect;
+        let x = source.x + source.width / 2.0;
+        ui.pointer_moved(x, source.y + 17.0, &mut text);
+        assert_eq!(ui.pointer_pressed(&mut text, 1), UiAction::SelectTabId(2));
+        for (target, action) in [
+            ("Tab 2", UiAction::None),
+            ("Tab 3", UiAction::MoveTab { id: 2, to: 3 }),
+            ("Tab 4", UiAction::None),
+        ] {
+            let y = named(&ui, target).rect.y + 17.0;
+            assert_eq!(ui.pointer_moved(x, y, &mut text), action);
+        }
+        assert_eq!(ui.pointer_released(), UiAction::None);
     }
 
     /// Draw one frame, which is what gives the interface the geometry every

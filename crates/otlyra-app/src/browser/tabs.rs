@@ -7,7 +7,9 @@
 
 use crate::ui::SystemPage;
 
-use super::{Browser, SURFACE_CHROME};
+use super::tab_organization::{self, Edit, OrganizedTab, Placement};
+use super::tab_tree::{self, Branch};
+use super::{Browser, SURFACE_CHROME, TabGroupId};
 
 /// One place a tab has been.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +35,14 @@ pub struct Tab {
     /// holding an index would then be holding a different tab without being told
     /// — which is exactly what a driver does between one command and the next.
     pub id: TabId,
+    /// Whether the tab appears in the sidebar's pinned section.
+    pub pinned: bool,
+    /// The pinned group, when the tab belongs to one.
+    pub group: Option<TabGroupId>,
+    /// The ordinary tab that opened this one, for sidebar presentation only.
+    pub opener: Option<TabId>,
+    /// Whether this tab's descendants are folded in the sidebar.
+    pub branch_collapsed: bool,
     /// What the address bar shows for it.
     pub url: String,
     /// Its title, or the URL until it has one.
@@ -114,6 +124,10 @@ impl Tab {
     pub fn blank() -> Self {
         Self {
             id: next_tab_id(),
+            pinned: false,
+            group: None,
+            opener: None,
+            branch_collapsed: false,
             url: String::new(),
             title: "New tab".to_owned(),
             error: None,
@@ -144,11 +158,70 @@ impl std::fmt::Debug for Tab {
     }
 }
 
+impl OrganizedTab for Tab {
+    fn tab_id(&self) -> TabId {
+        self.id
+    }
+
+    fn placement(&self) -> Placement {
+        Placement {
+            pinned: self.pinned,
+            group: self.group,
+        }
+    }
+
+    fn set_placement(&mut self, placement: Placement) {
+        self.pinned = placement.pinned;
+        self.group = placement.group;
+    }
+
+    fn branch(&self) -> Branch {
+        Branch {
+            opener: self.opener,
+            collapsed: self.branch_collapsed,
+        }
+    }
+
+    fn set_branch(&mut self, branch: Branch) {
+        self.opener = branch.opener;
+        self.branch_collapsed = branch.collapsed;
+    }
+}
+
 impl Browser {
+    /// Pin or unpin an open tab without navigating or changing the active tab.
+    pub fn set_tab_pinned(&mut self, id: TabId, pinned: bool) {
+        self.organize_tabs(&Edit::Pin(id, pinned));
+    }
+
+    pub(super) fn organize_tabs(&mut self, edit: &Edit) {
+        if edit.apply(&mut self.tabs, &mut self.tab_groups, &mut self.active) {
+            self.ui
+                .set_tab_groups(std::sync::Arc::clone(&self.tab_groups));
+            self.accessibility_dirty = true;
+        }
+    }
     /// Open a tab and make it active.
     pub fn new_tab(&mut self) {
-        self.tabs.push(Tab::blank());
-        self.active = self.tabs.len() - 1;
+        self.new_tab_with_opener(None);
+    }
+
+    /// A link explicitly opened in a new tab belongs to its source's branch,
+    /// unless that source is pinned. This relationship grants no web access.
+    pub(super) fn open_link_in_new_tab(&mut self, opener: TabId, url: &str) {
+        self.new_tab_with_opener(Some(opener));
+        self.navigate(url);
+    }
+
+    fn new_tab_with_opener(&mut self, opener: Option<TabId>) {
+        let parent = opener
+            .and_then(|id| self.tab_index(id))
+            .filter(|&index| !self.tabs[index].pinned);
+        let index = parent.map_or(self.tabs.len(), |index| tab_tree::end(&self.tabs, index));
+        let mut tab = Tab::blank();
+        tab.opener = parent.map(|index| self.tabs[index].id);
+        self.tabs.insert(index, tab);
+        self.active = index;
         self.sync_world();
         self.ui.address.clear();
         self.ui.focus_address();
@@ -184,6 +257,7 @@ impl Browser {
         self.remember_tab_scroll(index);
         self.world.close(self.tabs[index].id);
         let was_active = index == self.active;
+        tab_tree::detach(&mut self.tabs, index);
         let tab = self.tabs.remove(index);
         if self.closed_tabs.len() == CLOSED_TAB_LIMIT {
             self.closed_tabs.pop_front();
@@ -227,12 +301,14 @@ impl Browser {
         // untouched new tab. Removing it is not another user close to undo.
         let active = &self.tabs[self.active];
         if active.url.is_empty()
+            && !active.pinned
             && active.history.is_empty()
             && active.system.is_none()
             && self.world.page(active.id).is_none()
             && !self.world.loading(active.id)
         {
             self.world.close(active.id);
+            tab_tree::detach(&mut self.tabs, self.active);
             self.tabs.remove(self.active);
         }
         self.restore_tab(closed.tab, closed.index);
@@ -243,7 +319,8 @@ impl Browser {
     /// the same reading position. The page is fetched again in a new context.
     pub fn duplicate_tab(&mut self) {
         self.remember_scroll();
-        let tab = self.tabs[self.active].clone();
+        let mut tab = self.tabs[self.active].clone();
+        tab.set_placement(Placement::default());
         self.restore_tab(tab, self.active + 1);
     }
 
@@ -267,10 +344,18 @@ impl Browser {
                 .map_or_else(String::new, |entry| entry.url.clone());
         }
         tab.id = next_tab_id();
+        tab.set_branch(Branch::default());
         tab.navigation = None;
         tab.error = None;
         tab.system = None;
-        let index = index.min(self.tabs.len());
+        if tab
+            .group
+            .is_some_and(|id| !self.tab_groups.iter().any(|group| group.id == id))
+        {
+            tab.group = None;
+        }
+        let index =
+            tab_organization::insertion_index(&self.tabs, &self.tab_groups, tab.placement(), index);
         self.tabs.insert(index, tab);
         self.select_tab(index);
         if !url.is_empty() {
@@ -298,21 +383,7 @@ impl Browser {
     /// drag is interrupted by anything at all. Which tab is being read moves
     /// with it — a tab dragged somewhere else is still the tab you were on.
     pub fn move_tab(&mut self, id: TabId, to: usize) {
-        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
-            return;
-        };
-        let to = to.min(self.tabs.len().saturating_sub(1));
-        if from == to {
-            return;
-        }
-        let active = self.tabs[self.active].id;
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == active)
-            .unwrap_or(self.active.min(self.tabs.len() - 1));
+        tab_organization::move_tab(&mut self.tabs, &mut self.active, id, to);
     }
 
     /// Make a tab active.

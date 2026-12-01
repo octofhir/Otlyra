@@ -9,9 +9,10 @@ use clap::{Parser, ValueEnum};
 
 use otlyra_app::browser::Browser;
 use otlyra_app::menu::menu_bar;
+use otlyra_app::profile::ProfileMode;
 use otlyra_app::scene::DemoScene;
 use otlyra_app::{observability, run_window, write_screenshot};
-use otlyra_platform::{RendererBackend, StartupTrace, Viewport, WindowConfig};
+use otlyra_platform::{Painter, RendererBackend, StartupTrace, Viewport, WindowConfig};
 
 /// The page's work allocates small and often from one thread at a time: the
 /// script compiler's instruction and span buffers, style and layout records,
@@ -79,8 +80,7 @@ struct Cli {
     #[arg(long)]
     no_interface: bool,
 
-    /// Touch nothing this machine keeps: no cookie file, no bookmarks, no
-    /// keychain, and none of the saved preferences.
+    /// Run without reading or writing the ordinary browser profile.
     ///
     /// A run that renders a page and exits has no business holding somebody's
     /// signed-in sessions, and asking the keychain for the key to them puts a
@@ -88,10 +88,7 @@ struct Cli {
     /// binary, because the keychain decides by code signature and a fresh build
     /// has a fresh one.
     ///
-    /// `--screenshot` never persists anything either way, and `--no-interface`
-    /// implies this: with the browser's own interface hidden there is no way to
-    /// see or add a bookmark, so keeping them is cost with nothing on the other
-    /// side of it.
+    /// Screenshots, dumps, `--no-interface`, BiDi and MCP always use this mode.
     #[arg(long)]
     no_secrets: bool,
 
@@ -219,11 +216,11 @@ impl Cli {
     /// With a saved text scale of 105% applied, every `rem` on a mirrored page came
     /// out a twentieth larger than the reference's, and the difference was charged
     /// to layout.
-    fn settings(&self) -> otlyra_app::settings::Settings {
-        let mut settings = match self.keeps_nothing() {
-            true => otlyra_app::settings::Settings::default(),
-            false => otlyra_app::preferences::load(),
-        };
+    fn settings(&self, profile: &ProfileMode) -> otlyra_app::settings::Settings {
+        let mut settings = profile
+            .directory()
+            .map(otlyra_app::preferences::load)
+            .unwrap_or_default();
         if let Some(palette) = self.color_scheme {
             settings.appearance = match palette {
                 Palette::Light => otlyra_app::settings::Appearance::Light,
@@ -233,14 +230,29 @@ impl Cli {
         settings
     }
 
-    /// Whether this run reads nothing this machine keeps: the renders and dumps,
-    /// and the window `--no-interface` and `--no-secrets` open.
-    fn keeps_nothing(&self) -> bool {
-        self.no_secrets
+    /// Decide before opening any browser state, including preferences and caches.
+    fn profile_mode(&self) -> ProfileMode {
+        if self.no_secrets
             || self.no_interface
-            || self.screenshot.is_some()
+            || self.mcp
+            || self.bidi.is_some()
+            || self.offscreen_requested()
+        {
+            ProfileMode::Ephemeral
+        } else {
+            ProfileMode::persistent()
+        }
+    }
+
+    fn offscreen_requested(&self) -> bool {
+        self.screenshot.is_some()
             || self.dump_display_list.is_some()
-            || self.dump_source
+            || self.renderer == Renderer::Record
+            || self.dump_document_bytes()
+    }
+
+    fn dump_document_bytes(&self) -> bool {
+        self.dump_source
             || self.dump_dom.is_some()
             || self.dump_boxes
             || self.dump_fragments
@@ -286,12 +298,16 @@ enum Renderer {
     Record,
 }
 
-/// Answer the protocol until the process is stopped.
+/// Answer the protocol until the driver closes the browser or the process is stopped.
 ///
 /// No window: a driver asks for frames and gets them offscreen, so this needs
 /// neither an event loop nor a compositor. Attaching to a window a person is
 /// looking at is a later transport onto the same vocabulary.
-fn serve_bidi(port: u16, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn serve_bidi(
+    port: u16,
+    cli: &Cli,
+    profile: &ProfileMode,
+) -> Result<(), Box<dyn std::error::Error>> {
     let server = otlyra_app::bidi::listen(port)?;
     // On stdout rather than through the log: whatever started this reads one
     // line to learn where to connect, and the log belongs to a person.
@@ -299,11 +315,12 @@ fn serve_bidi(port: u16, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     std::io::Write::flush(&mut std::io::stdout())?;
     tracing::info!(address = %server.address(), "answering WebDriver BiDi");
 
-    let browser = browser(cli.settings());
+    let browser = browser(cli.settings(profile), profile);
     let mut session = cli.session(browser);
-    loop {
+    while !session.close_requested() {
         server.serve_one(&mut session)?;
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -311,22 +328,13 @@ fn main() -> ExitCode {
     STARTUP_TRACE.mark("main_entered");
     observability::init();
     let cli = Cli::parse();
+    let profile = cli.profile_mode();
     STARTUP_TRACE.mark("cli_parsed");
     // Pages' WebSockets and event streams open on threads of their own.
     otlyra_app::sockets::install();
 
-    if !cli.mcp
-        && cli.bidi.is_none()
-        && cli.screenshot.is_none()
-        && cli.dump_display_list.is_none()
-        && cli.renderer != Renderer::Record
-        && !cli.dump_source
-        && cli.dump_dom.is_none()
-        && !cli.dump_boxes
-        && !cli.dump_fragments
-        && cli.dump_selectors.is_none()
-    {
-        return match run_content_window(&cli) {
+    if !cli.mcp && cli.bidi.is_none() && !cli.offscreen_requested() {
+        return match run_content_window(&cli, profile) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("otlyra: {error}");
@@ -340,32 +348,22 @@ fn main() -> ExitCode {
     // replaces.
     // Nothing was named on the command line, so what happens is what the
     // preferences say happens.
-    if cli.url.is_none() && cli.file.is_none() && !cli.mcp && cli.bidi.is_none() {
-        let settings = cli.settings();
+    if let Some(path) = cli.screenshot.as_deref()
+        && cli.url.is_none()
+        && cli.file.is_none()
+        && !cli.mcp
+        && cli.bidi.is_none()
+        && !cli.dump_document_bytes()
+    {
+        let settings = cli.settings(&profile);
         STARTUP_TRACE.mark("preferences_ready");
-        let mut browser = browser(settings);
+        let mut browser = browser(settings, &profile);
         STARTUP_TRACE.mark("browser_ready");
-        let start = browser.settings_on_start();
-        if start == otlyra_app::settings::OnStart::Home {
-            browser.go_home();
-        }
-        return match cli.screenshot.as_deref() {
-            Some(path) => match screenshot(&mut browser, &cli, path) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("otlyra: {error}");
-                    ExitCode::FAILURE
-                }
-            },
-            None => {
-                open_inspector(&mut browser, &cli);
-                match run_windowed(&cli, &mut browser) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(error) => {
-                        eprintln!("otlyra: {error}");
-                        ExitCode::FAILURE
-                    }
-                }
+        return match screenshot(&mut browser, &cli, path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("otlyra: {error}");
+                ExitCode::FAILURE
             }
         };
     }
@@ -373,7 +371,7 @@ fn main() -> ExitCode {
     if cli.mcp {
         // stdout is the wire from here on. Everything this program says about
         // itself already goes to stderr, which is what makes that safe.
-        let browser = browser(cli.settings());
+        let browser = browser(cli.settings(&profile), &profile);
         let mut session = cli.session(browser);
         let input = std::io::BufReader::new(std::io::stdin().lock());
         return match otlyra_app::mcp::serve(&mut session, input, std::io::stdout().lock()) {
@@ -386,7 +384,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(port) = cli.bidi {
-        return match serve_bidi(port, &cli) {
+        return match serve_bidi(port, &cli, &profile) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("otlyra: {error}");
@@ -404,7 +402,7 @@ fn main() -> ExitCode {
         .or_else(|| cli.dump_dom.clone().flatten().map(Source::File));
 
     if let Some(source) = document {
-        return match open_document(source, &cli) {
+        return match open_document(source, &cli, &profile) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("otlyra: {error}");
@@ -413,12 +411,7 @@ fn main() -> ExitCode {
         };
     }
 
-    if cli.dump_dom.is_some()
-        || cli.dump_source
-        || cli.dump_boxes
-        || cli.dump_fragments
-        || cli.dump_selectors.is_some()
-    {
+    if cli.dump_document_bytes() {
         eprintln!("otlyra: --dump-dom, --dump-boxes and --dump-source need a --url or a --file");
         return ExitCode::FAILURE;
     }
@@ -437,37 +430,11 @@ fn main() -> ExitCode {
     }
 
     if cli.renderer == Renderer::Record {
-        let list = scene.build_display_list(viewport);
-        let mut painter = otlyra_gfx::RecordingPainter::new();
-        otlyra_gfx::render(&list, &mut painter);
-        for op in painter.ops() {
-            println!("{op:?}");
-        }
+        record_frame(&mut scene, viewport);
         return ExitCode::SUCCESS;
     }
 
-    let result = match cli.screenshot.as_deref() {
-        // The golden image is the demo scene: it is the one frame whose every pixel
-        // is ours, with no system font and no network in it.
-        Some(path) => write_screenshot(&mut scene, viewport, path),
-        None => {
-            let mut browser = browser(cli.settings());
-            run_windowed(&cli, &mut browser)
-        }
-    };
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("otlyra: {error}");
-            let mut source = std::error::Error::source(&error);
-            while let Some(cause) = source {
-                eprintln!("  caused by: {cause}");
-                source = cause.source();
-            }
-            ExitCode::FAILURE
-        }
-    }
+    unreachable!("native windows and all offscreen modes are handled above");
 }
 
 /// Where a document's bytes come from.
@@ -479,40 +446,14 @@ enum Source {
     File(PathBuf),
 }
 
-/// The whole pipeline we have, end to end: bytes, encoding, tree, and either a
-/// window or a dump of what we found on the way.
-///
-/// The fetch blocks before the window opens. That is wrong and it is temporary —
-/// the event loop must never wait on the network — and it is why `fetch_blocking`
-/// is spelled the way it is. Navigation over a channel is M9.
-fn open_document(source: Source, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    // One of the browser's own pages fetches nothing and parses nothing, so
-    // every step below it — the encoding decision, the tree, the dumps — has
-    // no input to work on. It goes straight to a window.
-    if let Source::Url(input) = &source
-        && let Some(page) = otlyra_app::ui::SystemPage::from_url(input)
-    {
-        let settings = cli.settings();
-        STARTUP_TRACE.mark("preferences_ready");
-        let mut browser = browser(settings);
-        STARTUP_TRACE.mark("browser_ready");
-        browser.open_system(page);
-        return match cli.screenshot.as_deref() {
-            Some(path) => Ok(write_screenshot(&mut browser, cli.viewport(), path)?),
-            None => Ok(run_windowed(cli, &mut browser)?),
-        };
-    }
-
-    // The dumps want the bytes here, on the way past; a window does not — it
-    // fetches for itself, off its own thread, and fetching twice would be a second
-    // request for the same page and a second parse of it.
-    let wants_bytes = cli.dump_source
-        || cli.dump_dom.is_some()
-        || cli.dump_boxes
-        || cli.dump_fragments
-        || cli.dump_selectors.is_some();
-    if !wants_bytes {
-        let mut browser = browser(cli.settings());
+/// Render or dump a named document without opening a native window.
+fn open_document(
+    source: Source,
+    cli: &Cli,
+    profile: &ProfileMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !cli.dump_document_bytes() {
+        let mut browser = browser(cli.settings(profile), profile);
         if cli.no_interface {
             browser.hide_interface();
         }
@@ -524,13 +465,15 @@ fn open_document(source: Source, cli: &Cli) -> Result<(), Box<dyn std::error::Er
             Source::Url(url) => url.clone(),
             Source::File(path) => path.display().to_string(),
         });
-        return match cli.screenshot.as_deref() {
-            Some(path) => screenshot(&mut browser, cli, path),
-            None => {
-                open_inspector(&mut browser, cli);
-                Ok(run_windowed(cli, &mut browser)?)
-            }
-        };
+        if let Some(path) = cli.screenshot.as_deref() {
+            return screenshot(&mut browser, cli, path);
+        }
+        prepare_capture(&mut browser, cli);
+        if let Some(path) = cli.dump_display_list.as_deref() {
+            return dump_browser_display_list(&mut browser, cli.viewport(), path);
+        }
+        record_frame(&mut browser, cli.viewport());
+        return Ok(());
     }
 
     let (bytes, transport_charset) = match &source {
@@ -605,26 +548,6 @@ fn open_document(source: Source, cli: &Cli) -> Result<(), Box<dyn std::error::Er
         return Ok(());
     }
 
-    // A document was named on the command line, and nothing asked for a dump: open
-    // the browser with it already loaded.
-    let settings = cli.settings();
-    STARTUP_TRACE.mark("preferences_ready");
-    let mut browser = browser(settings);
-    STARTUP_TRACE.mark("browser_ready");
-    browser.set_viewport(cli.viewport());
-    browser.set_zoom(cli.zoom);
-    browser.navigate(&match &source {
-        Source::Url(url) => url.clone(),
-        Source::File(path) => path.display().to_string(),
-    });
-
-    match cli.screenshot.as_deref() {
-        Some(path) => screenshot(&mut browser, cli, path)?,
-        None => {
-            open_inspector(&mut browser, cli);
-            run_windowed(cli, &mut browser)?;
-        }
-    }
     Ok(())
 }
 
@@ -679,6 +602,16 @@ fn screenshot(
     cli: &Cli,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    prepare_capture(browser, cli);
+    if let Some((x, y)) = cli.inspect_at {
+        write_screenshot(browser, cli.viewport(), path)?;
+        browser.inspect_at(x, y);
+    }
+    write_screenshot(browser, cli.viewport(), path)?;
+    Ok(())
+}
+
+fn prepare_capture(browser: &mut Browser, cli: &Cli) {
     browser.wait_for_load(LOAD_TIMEOUT);
     browser.prepare_frame(cli.viewport(), LOAD_TIMEOUT);
     // A page's frames start loading from the frame that lays their elements
@@ -692,12 +625,6 @@ fn screenshot(
         browser.prepare_frame(cli.viewport(), LOAD_TIMEOUT);
     }
     open_inspector(browser, cli);
-    if let Some((x, y)) = cli.inspect_at {
-        write_screenshot(browser, cli.viewport(), path)?;
-        browser.inspect_at(x, y);
-    }
-    write_screenshot(browser, cli.viewport(), path)?;
-    Ok(())
 }
 
 /// A point written as `X,Y`, for the flag that names one.
@@ -739,34 +666,9 @@ fn window_config(cli: &Cli) -> WindowConfig {
     }
 }
 
-/// Open the window, with the system clipboard attached first.
-///
-/// The one place the real pasteboard enters: a window means a person, and a
-/// person expects ⌘C to reach the clipboard the rest of their machine uses.
-/// Every headless mode keeps the in-memory default.
-fn run_windowed(cli: &Cli, browser: &mut Browser) -> Result<(), otlyra_app::AppError> {
-    browser.set_clipboard(Box::new(otlyra_app::clipboard::System::new()));
-    if cli.no_secrets || cli.no_interface {
-        // A window opened to look at one page. It gets the in-memory stores, so
-        // it can neither read nor overwrite what a real session kept — and it
-        // never asks the keychain, which is the difference between a rebuild
-        // that opens and one that opens a dialog first.
-        tracing::info!("keeping nothing from this run: no cookie file, no bookmarks, no keychain");
-        return run_window(window_config(cli), browser);
-    }
-    // The bookmarks the last run kept: a window means a person, and what they
-    // chose to keep outlives the process.
-    browser.persist_bookmarks();
-    // And the sessions the last run was signed in with, for the same reason and
-    // one degree more so: this file is what makes closing the browser not mean
-    // signing out of everything.
-    browser.persist_cookies();
-    run_window(window_config(cli), browser)
-}
-
 /// Construct page worlds on their owner; the native loop receives only chrome.
-fn run_content_window(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = otlyra_app::preferences::to_text(&cli.settings());
+fn run_content_window(cli: &Cli, profile: ProfileMode) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = otlyra_app::preferences::to_text(&cli.settings(&profile));
     STARTUP_TRACE.mark("preferences_ready");
     let content_cli = cli.clone();
     let mut window = otlyra_app::browser::WindowBrowser::spawn_native(
@@ -774,16 +676,15 @@ fn run_content_window(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         !cli.no_interface,
         Some(STARTUP_TRACE.clone()),
         move |text| {
-            let mut browser =
-                browser_with_text(otlyra_app::preferences::from_text(&settings), Some(text));
+            let mut browser = browser_with_text(
+                otlyra_app::preferences::from_text(&settings),
+                &profile,
+                Some(text),
+            );
             browser.set_viewport(content_cli.viewport());
             browser.set_zoom(content_cli.zoom);
             if content_cli.no_interface {
                 browser.hide_interface();
-            }
-            if !content_cli.no_secrets && !content_cli.no_interface {
-                browser.persist_bookmarks();
-                browser.persist_cookies();
             }
             if let Some(url) = &content_cli.url {
                 browser.navigate(url);
@@ -825,18 +726,18 @@ struct NetLoader {
 /// A browser and the loader that fills its jar.
 ///
 /// The jar is made first because the loader needs it, and the browser is given
-/// the store afterwards. In memory until a shell asks for a file: see
-/// `Browser::persist_cookies`.
-fn browser(settings: otlyra_app::settings::Settings) -> Browser {
-    browser_with_text(settings, None)
+/// the store afterwards.
+fn browser(settings: otlyra_app::settings::Settings, profile: &ProfileMode) -> Browser {
+    browser_with_text(settings, profile, None)
 }
 
 fn browser_with_text(
     settings: otlyra_app::settings::Settings,
+    profile: &ProfileMode,
     text: Option<otlyra_text::TextEngine>,
 ) -> Browser {
     let cookies = otlyra_app::cookies::CookieStore::in_memory();
-    let cache = browser_cache();
+    let cache = browser_cache(profile);
     let loader = NetLoader {
         loader: std::sync::OnceLock::new(),
         jar: cookies.jar(),
@@ -848,9 +749,7 @@ fn browser_with_text(
     };
     browser.set_cookie_store(cookies);
     browser.set_cache(cache);
-    if let Some(directory) = otlyra_app::preferences::directory() {
-        browser.set_code_cache(directory.join(CODE_CACHE_FOLDER));
-    }
+    browser.open_profile(profile.clone());
     browser
 }
 
@@ -867,13 +766,13 @@ fn browser_with_text(
 /// With nowhere to write — a platform that will not say where a program's files
 /// go, or a directory that cannot be made — the memory tier is the whole of it,
 /// and the browser says so rather than failing to start over a cache.
-fn browser_cache() -> otlyra_net::SharedCache {
+fn browser_cache(profile: &ProfileMode) -> otlyra_net::SharedCache {
     let cache: otlyra_net::SharedCache =
         std::sync::Arc::new(std::sync::Mutex::new(otlyra_net::cache::Cache::new()));
-    let Some(directory) =
-        otlyra_app::preferences::directory().map(|directory| directory.join(CACHE_FOLDER))
+    let Some(directory) = profile
+        .directory()
+        .map(|directory| directory.join(CACHE_FOLDER))
     else {
-        tracing::warn!("nowhere to keep a cache between runs");
         return cache;
     };
 
@@ -912,9 +811,6 @@ fn browser_cache() -> otlyra_net::SharedCache {
 
 /// What the cache directory is called inside the browser's own directory.
 const CACHE_FOLDER: &str = "cache";
-
-/// And where the compiled form of fetched scripts is kept.
-const CODE_CACHE_FOLDER: &str = "code-cache";
 
 /// How much of somebody's disk this may take.
 ///
@@ -1097,6 +993,41 @@ fn fetch(input: &str) -> Result<otlyra_net::LoadedResource, otlyra_net::NetError
     let url = otlyra_net::normalize(input)?;
     let loader = otlyra_net::Loader::new()?;
     loader.fetch_blocking(otlyra_net::LoadRequest::new(url))
+}
+
+fn record_frame(scene: &mut impl Painter, viewport: Viewport) {
+    let mut painter = otlyra_gfx::RecordingPainter::new();
+    scene.paint(&mut painter, viewport);
+    for op in painter.ops() {
+        println!("{op:?}");
+    }
+}
+
+/// Keep the layer clips and scroll offsets with each list. The individual
+/// lists alone are not enough to reconstruct what appeared in the viewport.
+fn dump_browser_display_list(
+    browser: &mut Browser,
+    viewport: Viewport,
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scene = browser.compose_scene(viewport);
+    let layers: Vec<_> = scene
+        .layers
+        .iter()
+        .map(|layer| {
+            let rect = layer.rect;
+            serde_json::json!({
+                "id": layer.id.0,
+                "rect": [rect.x, rect.y, rect.width, rect.height],
+                "offsets": layer.offsets,
+                "background": layer.background,
+                "list": layer.list.as_ref(),
+            })
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&serde_json::json!({ "layers": layers }))?;
+    std::fs::write(path, json)?;
+    Ok(())
 }
 
 /// Serialize the frame's display list to `path`.

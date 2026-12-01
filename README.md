@@ -81,11 +81,32 @@ just --list                                  # every other task
 `--screenshot` needs no display server and exits non-zero on failure, so it is
 what drives the image tests in CI.
 
+`--no-secrets` opens a window without using the ordinary browser profile.
+Screenshots, dumps, `--no-interface`, BiDi and MCP also use a temporary session:
+they do not read or write profile files or ask for the cookie key in Keychain.
+See [privacy in Otlyra](docs/privacy.md).
+
 Command/Control+Shift+T reopens a closed tab with its back/forward history and
 scroll position; up to 25 closed tabs are kept during the current run.
-The native window shows tabs in a drawer on the left. Toggle it from the top
-bar or press Command/Control+Shift+S. When hidden, it peeks out at the left edge
-of the page. Clicking back into the page dismisses it.
+The native window shows tabs in a full-height left column, with navigation
+controls and the page in the right pane. Use the sidebar button or
+Command/Control+Shift+S to switch between titled tabs and a
+compact rail. A narrow window switches to the rail without changing your
+choice for that run. Hovering over the edge or clicking the page does not
+open or dismiss the column.
+Right-click a tab (or open its **…** menu) to pin it, create a group, or move
+it to an existing group. Pinned tabs and their groups sit above ordinary
+tabs. You can also drop a tab on a group’s header. Click the arrow to
+collapse a group; its active tab stays visible.
+Removing a group leaves its tabs pinned. Pins and groups last for the current
+run only.
+
+On a page, **Open Link in New Tab** puts the new tab under its source in the
+sidebar. Use the arrow beside a parent tab to fold its branch. The active
+tab and its path stay visible. Closing or pinning a parent moves its children
+up a level instead of closing them. Pinned tabs and groups stay outside the
+tree; opening a link from a pinned tab creates a regular root tab.
+
 Control+Tab and Control+Shift+Tab cycle tabs, Command/Control+1–8 select one by
 position, and 9 selects the last. Option/Alt+Enter opens an address-bar entry in
 a new tab. Window → Duplicate Tab opens an independent copy beside the current
@@ -105,11 +126,14 @@ cargo run -- --file page.html --dump-selectors 'ul > li:first-child'
 cargo run -- --file page.html --inspector --screenshot shot.png
 ```
 
-`--bidi` answers WebDriver BiDi on a loopback port; `--mcp` answers the Model
-Context Protocol on stdin and stdout, so an agent can drive the browser with no
-client library at all.
+`--bidi` answers WebDriver BiDi on a loopback port; send `browser.close` to
+stop it. `--mcp` answers the Model Context Protocol on stdin and stdout.
+MCP clients can list tabs with `browser_tabs`, then open, activate, or close
+them with `browser_tab_open`, `browser_tab_activate`, and `browser_tab_close`.
+Open **Automation** in Otlyra's menu (or type `about:automation`) for an
+offline guide and commands you can copy.
 
-Neither surface has `script.evaluate` yet. A caller reads the page as Markdown,
+BiDi supports `script.evaluate`. MCP callers can read the page as Markdown,
 asks for everything on it that can be clicked or typed into, and acts on what it
 read by the handle it
 was given: no screenshot per turn and no selector guessed. Both readings come off

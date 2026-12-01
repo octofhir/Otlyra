@@ -39,6 +39,10 @@ fn tabs(titles: &[(&str, bool)]) -> Vec<TabLabel> {
             id: index as u64 + 1,
             title: (*title).to_owned(),
             loading: *loading,
+            pinned: false,
+            group: None,
+            opener: None,
+            branch_collapsed: false,
         })
         .collect()
 }

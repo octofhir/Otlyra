@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Notebook</title>
+<h1>Notebook</h1>
+<script>
+  const number = new URLSearchParams(location.search).get("n");
+  document.querySelector("h1").textContent = "Notebook " + number;
+</script>

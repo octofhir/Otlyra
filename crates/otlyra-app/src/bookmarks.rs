@@ -79,11 +79,8 @@ impl BookmarkStore {
     /// Never fails. A file that is not there is a browser nobody has kept anything
     /// in; a file that cannot be read is a warning and an empty list, because
     /// refusing to start over a bookmark file would be refusing to start.
-    pub fn persisted() -> Self {
-        let Some(file) = file_path() else {
-            tracing::warn!("nowhere to keep bookmarks; they will not survive this run");
-            return Self::default();
-        };
+    pub fn persisted(directory: &std::path::Path) -> Self {
+        let file = directory.join(FILE);
         let mut store = match std::fs::read_to_string(&file) {
             Ok(text) => from_text(&text),
             // Not a warning: a browser nobody has kept anything in has no file, and
@@ -208,15 +205,6 @@ impl BookmarkStore {
         }
         text
     }
-}
-
-/// Where the bookmarks live, if the platform will say.
-///
-/// Beside the preferences, and through the same function, so the environment
-/// override that keeps a test out of the developer's home directory covers this
-/// file too.
-fn file_path() -> Option<PathBuf> {
-    Some(crate::preferences::directory()?.join(FILE))
 }
 
 /// A tab or a newline in a field would be a second separator, so neither survives.

@@ -83,6 +83,10 @@ impl Browser {
                 id: tab.id.0,
                 title: tab.title.clone(),
                 loading: self.world.loading(tab.id),
+                pinned: tab.pinned,
+                group: tab.group,
+                opener: tab.opener.map(|id| id.0),
+                branch_collapsed: tab.branch_collapsed,
             })
             .collect()
     }
@@ -189,9 +193,12 @@ impl Browser {
                         &mut list,
                     );
                 }
-                _ => self
-                    .about
-                    .build_display_list(content, &mut self.text, &mut list),
+                SystemPage::About | SystemPage::Automation => {
+                    self.about.show_automation(system == SystemPage::Automation);
+                    self.about
+                        .build_display_list(content, &mut self.text, &mut list);
+                }
+                SystemPage::Settings => unreachable!("settings has its own retained surface"),
             }
             list.transform(g.scale);
             Arc::new(list)
@@ -367,7 +374,8 @@ impl Browser {
                 SystemPage::Bookmarks => 14u8,
                 SystemPage::Cookies => 15u8,
                 SystemPage::Cache => 16u8,
-                _ => 13u8,
+                SystemPage::Automation => 17u8,
+                SystemPage::About => 13u8,
             }
             .hash(&mut hasher);
             self.settings.builds().hash(&mut hasher);

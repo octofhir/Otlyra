@@ -303,6 +303,58 @@ fn initial_native_environment_events_precede_the_first_script() {
 }
 
 #[test]
+fn sidebar_reserves_content_width_before_the_first_script_and_on_mode_changes() {
+    let viewport = Viewport::new(2048, 1536, 2.0);
+    let mut window = WindowBrowser::spawn_native(viewport, true, None, |text| {
+        let mut browser =
+            Browser::with_fetcher_and_text(Fetcher::spawn(Properties), Default::default(), text);
+        browser.navigate("https://environment.test/sidebar");
+        browser
+    })
+    .unwrap();
+    window.ui.enable_sidebar(true);
+    let mut pump = FramePump::new(viewport);
+    pump.open(&mut window).unwrap();
+    ready(&mut window);
+    assert_eq!(property(&window, "width"), "776");
+    assert_eq!(property(&window, "height"), (768.0 - UI_HEIGHT).to_string());
+    assert_eq!(property(&window, "ratio"), "2");
+    assert_eq!(property(&window, "resizes"), "0");
+
+    let toggle = PlatformEvent::KeyPressed {
+        key: Key::Character('s'),
+        modifiers: Modifiers {
+            command: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Default::default()
+        },
+    };
+    for (width, resizes) in [(972, "1"), (776, "2")] {
+        assert_eq!(pump.event(&mut window, toggle), FrameRequest::Now);
+        pump.frame(&mut window).unwrap();
+        wait(&mut window, |window| {
+            window.snapshot.viewport.width == width * 2
+        });
+        assert_eq!(property(&window, "resizes"), resizes);
+        assert!(property(&window, "latest").starts_with(&format!("{width}|")));
+        pump.frame(&mut window).unwrap();
+        assert_eq!(property(&window, "resizes"), resizes);
+    }
+
+    pump.resize(&mut window, Viewport::new(1120, 1280, 2.0));
+    pump.frame(&mut window).unwrap();
+    wait(&mut window, |window| window.snapshot.viewport.width == 1016);
+    assert_eq!(property(&window, "resizes"), "3");
+    assert_eq!(pump.event(&mut window, toggle), FrameRequest::None);
+    pump.resize(&mut window, viewport);
+    pump.frame(&mut window).unwrap();
+    wait(&mut window, |window| window.snapshot.viewport.width == 1552);
+    assert_eq!(property(&window, "resizes"), "4");
+    assert_eq!(window.ui.sidebar_frame().unwrap().0.width, 248.0);
+}
+
+#[test]
 fn native_first_script_waits_for_confirmed_surface_dimensions_and_scale() {
     for scale in [1.0, 2.0] {
         for interface in [false, true] {

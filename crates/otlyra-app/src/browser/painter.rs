@@ -10,7 +10,6 @@ use otlyra_platform::{
     Scene, SceneLayer, Viewport, Waker,
 };
 
-use crate::about;
 use crate::page::PageScene;
 use crate::ui::{SystemPage, UI_HEIGHT, UiAction};
 
@@ -215,7 +214,9 @@ impl Painter for Browser {
             Some(SystemPage::Cookies) => {
                 (self.cookies_page.focused(), self.cookies_page.describe())
             }
-            Some(SystemPage::About) => (self.about.focused(), self.about.describe()),
+            Some(SystemPage::About | SystemPage::Automation) => {
+                (self.about.focused(), self.about.describe())
+            }
             // The pages that are still a placeholder draw no controls, so they
             // describe none.
             _ => (None, Vec::new()),
@@ -304,8 +305,9 @@ impl Painter for Browser {
 }
 
 impl Browser {
-    /// The same retained scene for a content owner, including page-only windows.
-    pub(super) fn compose_scene(&mut self, viewport: Viewport) -> Scene {
+    /// The retained scene, including page-only windows, for the content owner
+    /// and the command-line display-list dump.
+    pub fn compose_scene(&mut self, viewport: Viewport) -> Scene {
         self.compose_layers(viewport, true)
     }
 
@@ -528,7 +530,9 @@ impl Browser {
                     Some(SystemPage::Bookmarks) => self.bookmarks_page.pointer_moved(x, y),
                     Some(SystemPage::Cookies) => self.cookies_page.pointer_moved(x, y),
                     Some(SystemPage::Cache) => self.cache_page.pointer_moved(x, y),
-                    Some(SystemPage::About) => self.about.pointer_moved(x, y),
+                    Some(SystemPage::About | SystemPage::Automation) => {
+                        self.about.pointer_moved(x, y)
+                    }
                     _ => {}
                 }
             }
@@ -632,12 +636,9 @@ impl Browser {
                             self.handle_cache_action(action);
                             return;
                         }
-                        Some(SystemPage::About) => {
-                            if self.about.pointer_pressed(&mut self.text)
-                                == about::Action::OpenSettings
-                            {
-                                self.open_system(SystemPage::Settings);
-                            }
+                        Some(SystemPage::About | SystemPage::Automation) => {
+                            let action = self.about.pointer_pressed(&mut self.text);
+                            self.handle_about_action(action);
                             return;
                         }
                         _ => {}
@@ -741,7 +742,8 @@ impl Browser {
                 self.answer_file_request();
                 self.settings.pointer_released();
                 self.history_page.pointer_released();
-                self.ui.pointer_released();
+                let drop_action = self.ui.pointer_released();
+                self.apply(drop_action);
             }
 
             PlatformEvent::KeyPressed { key, modifiers } => {
@@ -870,14 +872,12 @@ impl Browser {
                                     break 'key;
                                 }
                             }
-                            Some(SystemPage::About) => {
-                                match self.about.key_pressed(key, modifiers, &mut self.text) {
-                                    Some(about::Action::OpenSettings) => {
-                                        self.open_system(SystemPage::Settings);
-                                        break 'key;
-                                    }
-                                    Some(_) => break 'key,
-                                    None => {}
+                            Some(SystemPage::About | SystemPage::Automation) => {
+                                if let Some(action) =
+                                    self.about.key_pressed(key, modifiers, &mut self.text)
+                                {
+                                    self.handle_about_action(action);
+                                    break 'key;
                                 }
                             }
                             _ => {}
@@ -1113,6 +1113,8 @@ impl Browser {
                     self.bookmarks_page.scroll_by(y);
                 } else if self.tabs[self.active].system == Some(SystemPage::Cookies) {
                     self.cookies_page.scroll_by(y);
+                } else if self.tabs[self.active].system == Some(SystemPage::Automation) {
+                    self.about.scroll_by(y);
                 } else if self.page_wheel(x, y) {
                     // The page heard the wheel and kept it.
                 } else if let Some(page) = self.world.page_mut(self.tabs[self.active].id) {
@@ -1274,15 +1276,13 @@ impl Browser {
                             self.handle_cookies_action(action);
                         }
                     }
-                    Some(SystemPage::About) => {
+                    Some(SystemPage::About | SystemPage::Automation) => {
                         if let Some(action) =
                             self.about
                                 .accessibility_action(index, action, &mut self.text)
                         {
                             self.activate_surface(SURFACE_SYSTEM);
-                            if action == about::Action::OpenSettings {
-                                self.open_system(SystemPage::Settings);
-                            }
+                            self.handle_about_action(action);
                         }
                     }
                     _ => {}

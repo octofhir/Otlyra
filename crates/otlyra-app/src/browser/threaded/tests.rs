@@ -192,6 +192,489 @@ fn ready(window: &mut WindowBrowser) {
 }
 
 #[test]
+fn sidebar_shifts_the_page_input_and_accessibility_at_both_scales() {
+    for scale in [1.0, 2.0] {
+        let viewport = Viewport::new((900.0 * scale) as u32, (640.0 * scale) as u32, scale);
+        let mut window = window(viewport, "https://page.example/");
+        window.ui.enable_sidebar(true);
+        let mut pump = FramePump::new(viewport);
+        pump.open(&mut window).unwrap();
+        ready(&mut window);
+        wait(&mut window, |window| {
+            window.snapshot.viewport.logical_width() == 652.0
+        });
+        pump.frame(&mut window).unwrap();
+
+        let scene = window.compose(viewport).unwrap();
+        let tabs = scene
+            .layers
+            .iter()
+            .find(|layer| layer.id == LayerId(LAYER_SIDEBAR))
+            .unwrap();
+        let page = &scene.layers[0];
+        assert_eq!(tabs.rect.width, (248.0 * scale) as u32);
+        assert_eq!(tabs.rect.x + tabs.rect.width, page.rect.x);
+        assert_eq!(page.rect.x + page.rect.width, viewport.width);
+        let tree = window.accessibility().unwrap();
+        let root = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Document)
+            .unwrap();
+        assert_eq!(
+            root.1.transform(),
+            Some(&accesskit::Affine::translate((248.0, 0.0)))
+        );
+
+        let x = 248.0 + 80.0;
+        let y = UI_HEIGHT + 56.0;
+        pump.event(&mut window, PlatformEvent::PointerMoved { x, y });
+        pump.event(&mut window, PlatformEvent::PointerPressed { clicks: 1 });
+        pump.event(&mut window, PlatformEvent::PointerReleased);
+        key(&mut window, 'a');
+        for character in "shifted input".chars() {
+            pump.event(&mut window, PlatformEvent::TextInput(character));
+        }
+        let serial = window.serial;
+        wait(&mut window, |window| window.snapshot.serial >= serial);
+        assert!(
+            window
+                .snapshot
+                .document
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("shifted input"))
+        );
+        assert_eq!(window.ui.sidebar_frame().unwrap().0.width, 248.0);
+
+        pump.event(&mut window, PlatformEvent::ContextMenuRequested);
+        let serial = window.serial;
+        wait(&mut window, |window| window.snapshot.serial >= serial);
+        assert_eq!(window.ui.context_menu().unwrap().0, (x, y));
+    }
+}
+
+#[test]
+fn sidebar_framepump_smoke_in_both_themes_with_a_scrollable_list() {
+    use crate::settings::{Appearance, Settings};
+
+    for (theme, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+        for (width, height, mode, left) in [(1024, 768, "expanded", 248), (560, 640, "compact", 52)]
+        {
+            for scale in [1, 2] {
+                let viewport = Viewport::new(width * scale, height * scale, f64::from(scale));
+                let mut window = WindowBrowser::spawn_native(viewport, true, None, move |text| {
+                    let mut settings = Settings::default();
+                    settings.appearance = theme;
+                    let mut browser =
+                        Browser::with_fetcher_and_text(Fetcher::spawn(Pages), settings, text);
+                    browser.navigate("about:about");
+                    for title in [
+                        "Design references and interaction notes for the vertical tab panel",
+                        "Reading list",
+                        "Rust handbook",
+                        "Release notes",
+                        "Changelog",
+                        "Project board",
+                        "Local previews",
+                        "Navigation notes",
+                        "API documentation",
+                        "Research",
+                        "Browser accessibility",
+                        "Rendering notes",
+                        "Ideas",
+                        "Downloads",
+                        "Search",
+                        "Settings",
+                        "One more tab",
+                        "Notes",
+                        "Sandbox review",
+                        "Inbox",
+                        "Typography",
+                        "New references",
+                        "Diff",
+                        "Local handbook",
+                        "Last tab",
+                    ] {
+                        browser.open_tab();
+                        let tab = browser.tabs.last_mut().unwrap();
+                        tab.title = title.into();
+                        tab.url = "https://fixture.test/".into();
+                    }
+                    browser
+                })
+                .unwrap();
+                window.ui.enable_sidebar(true);
+                let mut pump = FramePump::new(viewport);
+                pump.open(&mut window).unwrap();
+                ready(&mut window);
+                pump.frame(&mut window).unwrap();
+                assert_eq!(
+                    window.ui.sidebar_frame().unwrap().0,
+                    crate::ui::Rect::new(0.0, 0.0, f64::from(left), f64::from(height))
+                );
+                let scene = window.compose(viewport).unwrap();
+                let side = scene
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id == LayerId(LAYER_SIDEBAR))
+                    .unwrap();
+                let chrome = scene
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id == LayerId(LAYER_CHROME))
+                    .unwrap();
+                assert_eq!(side.rect.y, 0);
+                assert_eq!(side.rect.height, viewport.height);
+                assert_eq!(side.rect.x + side.rect.width, chrome.rect.x);
+                assert_eq!(chrome.rect.x + chrome.rect.width, viewport.width);
+                let describe = window.ui.describe();
+                let (focus, node) = describe
+                    .iter()
+                    .enumerate()
+                    .find(|(_, node)| {
+                        node.role == crate::widget::Role::Tab && node.label == "Reading list"
+                    })
+                    .unwrap();
+                let id = crate::a11y::described_node(focus);
+                pump.event(
+                    &mut window,
+                    PlatformEvent::AccessibilityRequest {
+                        node: id,
+                        action: otlyra_platform::AccessibilityAction::Focus,
+                    },
+                );
+                assert_eq!(window.ui.focused(), node.focus);
+                let pointer = PlatformEvent::PointerMoved {
+                    x: f64::from(left) / 2.0,
+                    y: node.rect.y + node.rect.height + 8.0,
+                };
+                pump.event(&mut window, pointer);
+                pump.frame(&mut window).unwrap();
+                if let Some(directory) = std::env::var_os("OTLYRA_SIDEBAR_CAPTURES") {
+                    let path = std::path::PathBuf::from(directory)
+                        .join(format!("{name}-{mode}-{scale}x.png"));
+                    std::fs::write(path, pump.png().unwrap()).unwrap();
+                }
+                assert_full_pixels(&mut window, &mut pump, viewport);
+                pump.event(
+                    &mut window,
+                    PlatformEvent::Scroll {
+                        x: 0.0,
+                        y: 1_000.0,
+                        source: otlyra_platform::ScrollSource::Wheel,
+                        modifiers: Modifiers::default(),
+                    },
+                );
+                pump.frame(&mut window).unwrap();
+                let nodes = window.ui.describe();
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|node| node.label == "Last tab" && node.rect.height > 0.0)
+                );
+                assert!(
+                    nodes
+                        .iter()
+                        .all(|node| node.label != "Reading list" || node.rect.height == 0.0)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sidebar_shows_groups_and_routes_the_native_context_menu() {
+    use crate::settings::{Appearance, Settings};
+
+    for (theme, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+        for (width, height, mode) in [(1024, 768, "expanded"), (560, 640, "compact")] {
+            for scale in [1, 2] {
+                let viewport = Viewport::new(width * scale, height * scale, f64::from(scale));
+                let mut window = WindowBrowser::spawn_native(viewport, true, None, move |text| {
+                    let mut settings = Settings::default();
+                    settings.appearance = theme;
+                    let mut browser =
+                        Browser::with_fetcher_and_text(Fetcher::spawn(Pages), settings, text);
+                    browser.navigate("about:about");
+                    let first = browser.active_id();
+                    let mut seed = |title: &str| {
+                        let id = browser.open_tab();
+                        browser.tabs.last_mut().unwrap().title = title.to_owned();
+                        id
+                    };
+                    let home = seed("Release dashboard");
+                    let work = seed("JavaScript scenarios");
+                    let reading = seed("Web standards");
+                    seed("Reading list");
+                    let ordinary = seed("Local previews");
+                    browser.set_tab_pinned(home, true);
+                    browser.apply(UiAction::CreateTabGroup(first.0));
+                    browser.apply(UiAction::CreateTabGroup(reading.0));
+                    let workflows = browser.tab_groups[0].id;
+                    let research = browser.tab_groups[1].id;
+                    browser.apply(UiAction::RenameTabGroup(workflows, "Workflows".to_owned()));
+                    browser.apply(UiAction::RenameTabGroup(research, "Research".to_owned()));
+                    browser.apply(UiAction::MoveTabToGroup(work.0, Some(workflows)));
+                    browser.apply(UiAction::SetTabGroupCollapsed(research, true));
+                    assert!(!browser.tabs[browser.tab_index(ordinary).unwrap()].pinned);
+                    browser
+                })
+                .unwrap();
+                window.ui.enable_sidebar(true);
+                let mut pump = FramePump::new(viewport);
+                pump.open(&mut window).unwrap();
+                ready(&mut window);
+                pump.frame(&mut window).unwrap();
+                let selected = window.tabs[window.active].id;
+                let active_label = format!("Pinned: {}", window.tabs[window.active].title);
+                let rect = |window: &WindowBrowser, label: &str| {
+                    window
+                        .ui
+                        .describe()
+                        .into_iter()
+                        .find(|node| node.label == label && node.rect.height > 0.0)
+                        .unwrap_or_else(|| panic!("{label} must be visible"))
+                        .rect
+                };
+                let point =
+                    |pump: &mut FramePump, window: &mut WindowBrowser, rect: crate::ui::Rect| {
+                        pump.event(
+                            window,
+                            PlatformEvent::PointerMoved {
+                                x: rect.x + rect.width * 0.5,
+                                y: rect.y + rect.height * 0.5,
+                            },
+                        );
+                    };
+                let click =
+                    |pump: &mut FramePump, window: &mut WindowBrowser, rect: crate::ui::Rect| {
+                        point(pump, window, rect);
+                        pump.event(window, PlatformEvent::PointerPressed { clicks: 1 });
+                        pump.event(window, PlatformEvent::PointerReleased);
+                        pump.frame(window).unwrap();
+                    };
+                let locate_group = |window: &WindowBrowser| {
+                    window
+                        .ui
+                        .describe()
+                        .into_iter()
+                        .find(|node| node.label.starts_with("Workflows") && node.rect.height > 0.0)
+                        .unwrap()
+                        .rect
+                };
+                assert!(rect(&window, "Pinned: Release dashboard").y < locate_group(&window).y);
+                assert!(
+                    rect(&window, "Pinned: JavaScript scenarios").y
+                        < rect(&window, "Local previews").y
+                );
+                let capture = |pump: &mut FramePump, state: &str| {
+                    if let Some(directory) = std::env::var_os("OTLYRA_SIDEBAR_CAPTURES") {
+                        let path = std::path::PathBuf::from(directory)
+                            .join(format!("groups{state}-{name}-{mode}-{scale}x.png"));
+                        std::fs::write(path, pump.png().unwrap()).unwrap();
+                    }
+                };
+                capture(&mut pump, "");
+
+                let header = locate_group(&window);
+                click(&mut pump, &mut window, header);
+                assert!(window.groups[0].collapsed);
+                rect(&window, &active_label);
+                assert!(
+                    !window
+                        .ui
+                        .describe()
+                        .iter()
+                        .any(|node| node.label == "Pinned: JavaScript scenarios")
+                );
+                assert_eq!(window.tabs[window.active].id, selected);
+                capture(&mut pump, "-collapsed");
+
+                let tab = rect(&window, "Local previews");
+                point(&mut pump, &mut window, tab);
+                pump.event(&mut window, PlatformEvent::ContextMenuRequested);
+                pump.frame(&mut window).unwrap();
+                let pin = rect(&window, "Pin tab");
+                click(&mut pump, &mut window, pin);
+                assert!(rect(&window, "Pinned: Local previews").y < locate_group(&window).y);
+                assert_eq!(window.tabs[window.active].id, selected);
+
+                let reading = window
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.title == "Reading list")
+                    .unwrap()
+                    .id;
+                let tab = rect(&window, "Reading list");
+                point(&mut pump, &mut window, tab);
+                pump.event(&mut window, PlatformEvent::PointerPressed { clicks: 1 });
+                pump.frame(&mut window).unwrap();
+                let research = rect(&window, "Research");
+                point(&mut pump, &mut window, research);
+                pump.frame(&mut window).unwrap();
+                assert!(window.ui.dragging_tab());
+                assert_eq!(window.tabs[window.active].group, None);
+                capture(&mut pump, "-drop");
+                pump.event(&mut window, PlatformEvent::PointerReleased);
+                pump.frame(&mut window).unwrap();
+                assert_eq!(window.tabs[window.active].id, reading);
+                assert_eq!(window.tabs[window.active].group, Some(window.groups[1].id));
+                assert!(window.groups[1].collapsed);
+                rect(&window, "Pinned: Reading list");
+                let serial = window.serial;
+                wait(&mut window, |window| {
+                    window.snapshot.serial >= serial && window.pending.is_empty()
+                });
+                assert!(window.snapshot.groups[0].collapsed);
+                assert_full_pixels(&mut window, &mut pump, viewport);
+            }
+        }
+    }
+}
+
+#[test]
+fn sidebar_shows_link_opened_tabs_in_foldable_branches() {
+    struct Links;
+    impl Loader for Links {
+        fn load(&self, url: &str) -> Result<Loaded, String> {
+            let (title, next) = match url.rsplit('/').next().unwrap() {
+                "root" => ("Project index", "/child"),
+                "child" => ("API reference", "/grandchild"),
+                "grandchild" => ("Examples", "/root"),
+                "sibling" => ("Release notes", "/root"),
+                _ => panic!("unexpected fixture URL {url}"),
+            };
+            Ok(Loaded {
+                bytes: format!(
+                    r#"<!doctype html><title>{title}</title><body style="margin:0">
+                    <a href="{next}" style="position:absolute;left:40px;top:40px">Open the next page</a>
+                    <a href="/sibling" style="position:absolute;left:40px;top:80px">Read the release notes</a>"#
+                )
+                .into_bytes(),
+                content_type: Some("text/html".into()),
+                final_url: url.into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    for (width, mode) in [(1024, "expanded"), (560, "compact")] {
+        let viewport = Viewport::new(width, 640, 1.0);
+        let mut window = WindowBrowser::spawn_native(viewport, true, None, |text| {
+            let mut browser =
+                Browser::with_fetcher_and_text(Fetcher::spawn(Links), Default::default(), text);
+            browser.navigate("https://fixture.test/root");
+            let pinned = browser.open_tab();
+            browser.tabs.last_mut().unwrap().title = "Dashboard".into();
+            browser.set_tab_pinned(pinned, true);
+            browser
+        })
+        .unwrap();
+        window.ui.enable_sidebar(true);
+        let mut pump = FramePump::new(viewport);
+        pump.open(&mut window).unwrap();
+        ready(&mut window);
+        pump.frame(&mut window).unwrap();
+        let root = window.tabs[window.active].id;
+        let describe = |window: &WindowBrowser, label: &str| {
+            window
+                .ui
+                .describe()
+                .into_iter()
+                .find(|node| node.label == label && node.rect.height > 0.0)
+                .unwrap_or_else(|| panic!("{label} must be visible"))
+                .rect
+        };
+        let click = |pump: &mut FramePump, window: &mut WindowBrowser, rect: crate::ui::Rect| {
+            pump.event(
+                window,
+                PlatformEvent::PointerMoved {
+                    x: rect.x + rect.width * 0.5,
+                    y: rect.y + rect.height * 0.5,
+                },
+            );
+            pump.event(window, PlatformEvent::PointerPressed { clicks: 1 });
+            pump.event(window, PlatformEvent::PointerReleased);
+            pump.frame(window).unwrap();
+        };
+        let open = |pump: &mut FramePump, window: &mut WindowBrowser, y: f64, expected: &str| {
+            let parent = window.tabs[window.active].id;
+            let x = window.ui.sidebar_frame().unwrap().0.width + 47.0;
+            pump.event(
+                window,
+                PlatformEvent::PointerMoved {
+                    x,
+                    y: UI_HEIGHT + y,
+                },
+            );
+            pump.event(window, PlatformEvent::ContextMenuRequested);
+            wait(window, |window| window.ui.context_menu().is_some());
+            pump.frame(window).unwrap();
+            let row = describe(window, "Open Link in New Tab");
+            click(pump, window, row);
+            wait(window, |window| {
+                let active = &window.tabs[window.active];
+                active.title == expected && !active.loading
+            });
+            pump.frame(window).unwrap();
+            let active = &window.tabs[window.active];
+            assert_eq!(active.opener, Some(parent));
+            active.id
+        };
+        let child = open(&mut pump, &mut window, 47.0, "API reference");
+        let grandchild = open(&mut pump, &mut window, 47.0, "Examples");
+        let root_row = describe(&window, "Project index");
+        click(&mut pump, &mut window, root_row);
+        let sibling = open(&mut pump, &mut window, 87.0, "Release notes");
+        assert_eq!(
+            window.tabs[1..]
+                .iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            [root, child, grandchild, sibling]
+        );
+        window.apply(UiAction::SelectTabId(grandchild.0));
+        pump.frame(&mut window).unwrap();
+        let capture = |pump: &mut FramePump, state: &str| {
+            if let Some(directory) = std::env::var_os("OTLYRA_SIDEBAR_CAPTURES") {
+                let path =
+                    std::path::PathBuf::from(directory).join(format!("tree-{mode}-{state}.png"));
+                std::fs::write(path, pump.png().unwrap()).unwrap();
+            }
+        };
+        capture(&mut pump, "open");
+        let fold = describe(&window, "Collapse branch: Project index");
+        click(&mut pump, &mut window, fold);
+        assert!(window.tabs[1].branch_collapsed);
+        assert_eq!(window.tabs[window.active].id, grandchild);
+        for label in [
+            "Pinned: Dashboard",
+            "Project index",
+            "API reference",
+            "Examples",
+        ] {
+            describe(&window, label);
+        }
+        assert!(
+            !window
+                .ui
+                .describe()
+                .iter()
+                .any(|node| node.label == "Release notes")
+        );
+        capture(&mut pump, "folded");
+        let serial = window.serial;
+        wait(&mut window, |window| {
+            window.snapshot.serial >= serial && window.pending.is_empty()
+        });
+        assert!(window.snapshot.tabs[1].branch_collapsed);
+        assert_eq!(window.tabs.len(), 5);
+        assert_full_pixels(&mut window, &mut pump, viewport);
+    }
+}
+
+#[test]
 fn a_page_pointer_move_reuses_the_published_tab_metadata() {
     let viewport = Viewport::new(900, 640, 1.0);
     let mut window = window(viewport, "https://page.example/");
@@ -1107,9 +1590,12 @@ fn activation_and_scale_changes_keep_full_content_damage() {
     wait_pending_field(&window, "pending change");
     let _resume = pause_owner(&window);
     window.receive();
-    window.presented_content = Some((TabId(u64::MAX), viewport));
+    window.presented_content = Some((TabId(u64::MAX), window.content_geometry(viewport)));
     assert!(window.compose(viewport).unwrap().layers[0].dirty.is_none());
-    window.presented_content = Some((window.tabs[window.active].id, viewport));
+    window.presented_content = Some((
+        window.tabs[window.active].id,
+        window.content_geometry(viewport),
+    ));
     let scaled = Viewport::new(1800, 1280, 2.0);
     assert!(window.compose(scaled).unwrap().layers[0].dirty.is_none());
     window.frame_complete(true);

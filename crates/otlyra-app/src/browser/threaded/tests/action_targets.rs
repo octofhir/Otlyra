@@ -58,6 +58,110 @@ fn tab_control(window: &WindowBrowser, close: bool) -> crate::widget::Rect {
 }
 
 #[test]
+fn pin_and_group_edits_project_and_converge_while_the_owner_is_busy() {
+    let viewport = Viewport::new(900, 640, 1.0);
+    let mut window = three_tabs(viewport);
+    let first = window.tabs[0].id;
+    let second = window.tabs[1].id;
+    let regular = window.tabs[2].id;
+    let resume = pause_owner(&window);
+
+    window.apply(UiAction::SetTabPinned(second.0, true));
+    window.apply(UiAction::CreateTabGroup(first.0));
+    let group = window.groups[0].id;
+    window.apply(UiAction::MoveTabToGroup(second.0, Some(group)));
+    window.apply(UiAction::SetTabGroupCollapsed(group, true));
+    window.apply(UiAction::SelectTabId(second.0));
+    let order = |window: &WindowBrowser| window.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+    assert_eq!(order(&window), [first, second, regular]);
+    assert_eq!(window.tabs[window.active].id, second);
+    assert_eq!(window.tabs[1].group, Some(group));
+    assert!(window.groups[0].collapsed);
+
+    drop(resume);
+    settled(&mut window);
+    assert_eq!(order(&window), [first, second, regular]);
+    assert_eq!(window.tabs[window.active].id, second);
+    assert_eq!(window.groups[0].id, group);
+    assert!(window.groups[0].collapsed);
+    assert_eq!(
+        inspect(&window, move |browser| (
+            browser.active_id(),
+            browser.tab_groups[0].id,
+            browser.tab_groups[0].collapsed,
+            browser.tabs[1].group,
+        )),
+        (second, group, true, Some(group))
+    );
+}
+
+#[test]
+fn closing_a_parent_does_not_replace_a_child_not_yet_published_to_the_window() {
+    let viewport = Viewport::new(900, 640, 1.0);
+    let mut window = window(viewport, "https://page.example/");
+    ready(&mut window);
+    let parent = window.tabs[0].id;
+    let resume = pause_owner(&window);
+    window
+        .sender
+        .send(Command::Task(Box::new(move |browser| {
+            browser.open_link_in_new_tab(parent, "https://child.example/");
+        })))
+        .unwrap();
+    window.apply(UiAction::CloseTabId(parent.0));
+    assert_eq!(window.tabs.len(), 1);
+    assert!(window.tabs[0].url.is_empty(), "optimistic placeholder");
+    drop(resume);
+    settled(&mut window);
+    assert_eq!(window.tabs.len(), 1);
+    assert_eq!(window.tabs[0].url, "https://child.example/");
+    assert_eq!(window.tabs[0].opener, None);
+}
+
+#[test]
+fn stale_actions_cannot_change_a_replacement_tab_or_group() {
+    let viewport = Viewport::new(900, 640, 1.0);
+    let mut window = three_tabs(viewport);
+    let first = window.tabs[0].id;
+    let second = window.tabs[1].id;
+    let last = window.tabs[2].id;
+    window.apply(UiAction::CreateTabGroup(first.0));
+    settled(&mut window);
+    let old = window.groups[0].id;
+
+    let resume = pause_owner(&window);
+    window.apply(UiAction::RemoveTabGroup(old));
+    window.apply(UiAction::CloseTabId(first.0));
+    window.apply(UiAction::CreateTabGroup(second.0));
+    let new = window.groups[0].id;
+    assert_ne!(new, old);
+    for action in [
+        UiAction::SetTabPinned(first.0, true),
+        UiAction::CreateTabGroup(first.0),
+        UiAction::RenameTabGroup(old, "Wrong group".to_owned()),
+        UiAction::SetTabGroupCollapsed(old, true),
+        UiAction::MoveTabToGroup(last.0, Some(old)),
+    ] {
+        window.apply(action);
+    }
+    assert_eq!(window.groups.len(), 1);
+    assert_eq!(window.groups[0].name, "Group 1");
+    assert!(!window.groups[0].collapsed);
+    assert!(!window.tabs[1].pinned);
+    drop(resume);
+    settled(&mut window);
+    assert_eq!(
+        inspect(&window, move |browser| (
+            browser.tab_groups.len(),
+            browser.tab_groups[0].id,
+            browser.tab_groups[0].collapsed,
+            browser.tabs[1].pinned,
+        )),
+        (1, new, false, false)
+    );
+}
+
+#[test]
 fn retained_tab_controls_keep_their_target_after_an_owner_reorder() {
     for scale in [1.0, 2.0] {
         for close in [false, true] {

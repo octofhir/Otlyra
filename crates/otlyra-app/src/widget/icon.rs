@@ -156,6 +156,32 @@ pub fn plus(list: &mut DisplayList, rect: Rect, color: Color) {
     stroke(list, path, color, 1.6);
 }
 
+/// Three dots: manage the tab or group in this row.
+pub fn ellipsis(list: &mut DisplayList, rect: Rect, color: Color) {
+    let (centre, reach) = centre(rect, 0.27);
+    for offset in [-reach, 0.0, reach] {
+        let dot = Circle::new((centre.x + offset, centre.y), 1.15);
+        fill(list, dot.to_path(0.1), color);
+    }
+}
+
+/// A thumbtack: a tab kept above ordinary tabs.
+pub fn pin(list: &mut DisplayList, rect: Rect, color: Color) {
+    let (centre, reach) = centre(rect, 0.29);
+    let at = |x: f64, y: f64| (centre.x + reach * x, centre.y + reach * y);
+    let mut path = BezPath::new();
+    path.move_to(at(-0.7, -1.0));
+    path.line_to(at(0.7, -1.0));
+    path.line_to(at(0.45, -0.15));
+    path.line_to(at(0.9, 0.4));
+    path.line_to(at(-0.9, 0.4));
+    path.line_to(at(-0.45, -0.15));
+    path.close_path();
+    path.move_to(at(0.0, 0.4));
+    path.line_to(at(0.0, 1.15));
+    stroke(list, path, color, 1.35);
+}
+
 /// A cross: close a tab, clear a field, dismiss a message.
 pub fn cross(list: &mut DisplayList, rect: Rect, color: Color) {
     let (centre, reach) = centre(rect, 0.22);

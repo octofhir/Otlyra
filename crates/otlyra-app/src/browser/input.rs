@@ -371,7 +371,9 @@ impl Browser {
                 Some(SystemPage::Bookmarks) => self.bookmarks_page.cursor_at(x, y, &mut self.text),
                 Some(SystemPage::Cookies) => self.cookies_page.cursor_at(x, y, &mut self.text),
                 Some(SystemPage::Cache) => self.cache_page.cursor_at(x, y, &mut self.text),
-                Some(SystemPage::About) => self.about.cursor_at(x, y, &mut self.text),
+                Some(SystemPage::About | SystemPage::Automation) => {
+                    self.about.cursor_at(x, y, &mut self.text)
+                }
                 None if self.link_under_pointer().is_some() => Cursor::Pointer,
                 None => Cursor::Default,
             }

@@ -62,6 +62,7 @@ pub mod menu;
 pub mod observability;
 pub mod page;
 pub mod preferences;
+pub mod profile;
 pub mod scene;
 pub mod secret;
 pub mod settings;

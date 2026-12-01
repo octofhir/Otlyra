@@ -915,6 +915,7 @@ fn a_menu_asked_for_over_a_link_offers_the_link() {
 
     assert_eq!(browser.tabs.len(), before + 1);
     assert_eq!(browser.tabs[before].url, "https://start.example/next");
+    assert_eq!(browser.tabs[before].opener, Some(browser.tabs[0].id));
     assert_eq!(browser.tabs[0].url, "https://start.example/");
     assert!(!browser.ui().popup_open(), "choosing a row closes the menu");
 }

@@ -1069,6 +1069,7 @@ pub struct Paragraph {
     size: f32,
     color: Color,
     rect: Rect,
+    described: bool,
 }
 
 impl Paragraph {
@@ -1079,11 +1080,31 @@ impl Paragraph {
             size,
             color,
             rect: Rect::ZERO,
+            described: false,
         }
+    }
+
+    /// Expose fixed prose in browser-owned help to assistive technology.
+    pub fn described(mut self) -> Self {
+        self.described = true;
+        self
     }
 }
 
 impl<A> Widget<A> for Paragraph {
+    fn describe(&self, out: &mut Vec<Described>) {
+        if self.described && !self.content.is_empty() {
+            out.push(Described {
+                rect: self.rect,
+                role: Role::Label,
+                label: self.content.clone(),
+                value: None,
+                focus: None,
+                enabled: true,
+            });
+        }
+    }
+
     fn measure(&mut self, available: Size, cx: &mut Cx) -> Size {
         if self.content.is_empty() || available.width <= 0.0 {
             return Size::ZERO;
@@ -1106,7 +1127,6 @@ impl<A> Widget<A> for Paragraph {
         if self.content.is_empty() || self.rect.width <= 0.0 {
             return;
         }
-        let line_height = cx.line_height(self.size);
         let shaped = cx.text.shape(
             &self.content,
             &cx.fonts,
@@ -1119,7 +1139,8 @@ impl<A> Widget<A> for Paragraph {
                 run.font_size,
                 run.normalized_coords.clone(),
                 Brush::Solid(self.color),
-                Affine::translate((self.rect.x, self.rect.y + run.line as f64 * line_height)),
+                // Shaped glyphs already contain the baseline for their line.
+                Affine::translate((self.rect.x, self.rect.y)),
                 true,
                 run.glyphs.clone(),
             );
@@ -2601,6 +2622,21 @@ mod tests {
                 lines, counted,
                 "at {room} wide the paragraph was counted for {counted} lines and drew {lines}"
             );
+            for item in list.items() {
+                if let DisplayItem::Glyphs {
+                    transform, glyphs, ..
+                } = item
+                {
+                    for glyph in glyphs {
+                        let at = *transform
+                            * otlyra_gfx::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y));
+                        assert!(
+                            (0.0..=measured.height).contains(&at.y),
+                            "at {room} wide {at:?} is below the paragraph ({measured:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 

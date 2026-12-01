@@ -52,8 +52,7 @@ impl Server {
     /// Accept one client and answer it until it goes away.
     ///
     /// Returns when the client disconnects, so a caller that wants to serve
-    /// another calls again. A driver that quits and reconnects is the ordinary
-    /// case and does not need the browser restarted with it.
+    /// another calls again, unless the driver explicitly sends `browser.close`.
     pub fn serve_one(&self, session: &mut Session) -> std::io::Result<()> {
         let (stream, peer) = self.listener.accept()?;
         tracing::info!(%peer, "a driver connected");
@@ -103,6 +102,9 @@ impl Server {
                 if let Some(reply) = start(session, &text)
                     && !send(&mut socket, &reply)
                 {
+                    break;
+                }
+                if session.close_requested() {
                     break;
                 }
             }

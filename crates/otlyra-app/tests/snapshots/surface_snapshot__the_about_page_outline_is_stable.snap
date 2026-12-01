@@ -5,8 +5,8 @@ expression: outline(&list)
 fill #f4f4f7ff (0.0, 78.0) 900.0x622.0
 glyphs n=6 size=22 #1c1c21ff at (170.0, 102.0)
 glyphs n=98 size=13 #6e6e78ff at (170.0, 143.7)
-glyphs n=94 size=13 #6e6e78ff at (170.0, 161.2)
-glyphs n=47 size=13 #6e6e78ff at (170.0, 178.8)
+glyphs n=94 size=13 #6e6e78ff at (170.0, 143.7)
+glyphs n=47 size=13 #6e6e78ff at (170.0, 143.7)
 fill #ffffffff (170.0, 208.3) 560.0x215.9
 glyphs n=10 size=13 #6e6e78ff at (182.0, 220.4)
 glyphs n=7 size=13 #6e6e78ff at (182.0, 261.9)

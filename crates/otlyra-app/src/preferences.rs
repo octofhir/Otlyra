@@ -9,60 +9,12 @@
 //! does not fit the subset is skipped with a warning rather than refused — a
 //! preferences file is not worth failing to start over, and a person who has
 //! hand-edited one wants the rest of their settings back.
-//!
-//! # Where
-//!
-//! The platform's own configuration directory, worked out from the environment
-//! rather than taken from a crate: it is three cases, they are stable, and a
-//! dependency for them would be one more thing to keep current for as long as
-//! this program exists.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::settings::{Appearance, OnStart, Settings};
 
-/// What this program's directory is called inside the platform's.
-const FOLDER: &str = "Otlyra";
-/// And the file inside that.
 const FILE: &str = "preferences.toml";
-
-/// The directory the browser keeps its own files in, if the platform will say.
-///
-/// Derived from the preferences' path rather than worked out a second time, so the
-/// `OTLYRA_CONFIG_DIR` override covers everything the browser saves — a test that
-/// redirected the preferences and not the bookmarks would still be writing into the
-/// developer's home directory.
-pub fn directory() -> Option<PathBuf> {
-    path()?.parent().map(std::path::Path::to_path_buf)
-}
-
-/// Where the preferences live, if the platform will say.
-pub fn path() -> Option<PathBuf> {
-    // An escape hatch, and the reason it exists is worth stating: without it a
-    // test that saves a preference writes the *developer's* preferences, and the
-    // next test that starts a browser reads them back. That is a test suite whose
-    // result depends on what the last run happened to click, which is how a
-    // machine ends up being the only one where anything passes.
-    if let Some(directory) = std::env::var_os("OTLYRA_CONFIG_DIR") {
-        return Some(PathBuf::from(directory).join(FILE));
-    }
-    platform_path()
-}
-
-/// Where the platform keeps a program's configuration, ignoring the override.
-fn platform_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let directory = if cfg!(target_os = "macos") {
-        home?.join("Library").join("Application Support")
-    } else if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)?
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.map(|home| home.join(".config")))?
-    };
-    Some(directory.join(FOLDER).join(FILE))
-}
 
 /// Read the preferences, falling back to the defaults for anything missing.
 ///
@@ -70,11 +22,8 @@ fn platform_path() -> Option<PathBuf> {
 /// configured, and a file that cannot be read is a warning and the defaults —
 /// refusing to start over a preferences file would be refusing to start over
 /// something the reader can live without.
-pub fn load() -> Settings {
-    let Some(path) = path() else {
-        return Settings::default();
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+pub fn load(directory: &Path) -> Settings {
+    let Ok(text) = std::fs::read_to_string(directory.join(FILE)) else {
         // Not a warning: a browser that has never been configured has no file,
         // and saying so on every launch would be noise about the ordinary case.
         return Settings::default();
@@ -87,13 +36,9 @@ pub fn load() -> Settings {
 /// Failure is a warning and nothing else. A preference that could not be saved
 /// is a preference that lasts until the browser closes, which is worse than
 /// saving it and better than refusing to change it.
-pub fn save(settings: &Settings) {
-    let Some(path) = path() else {
-        return;
-    };
-    if let Some(directory) = path.parent()
-        && let Err(error) = std::fs::create_dir_all(directory)
-    {
+pub fn save(directory: &Path, settings: &Settings) {
+    let path = directory.join(FILE);
+    if let Err(error) = std::fs::create_dir_all(directory) {
         tracing::warn!(%error, path = %directory.display(), "could not make the preferences directory");
         return;
     }
@@ -339,18 +284,6 @@ mod tests {
         // no way back, because the slider could not reach the value to change it.
         assert_eq!(from_text("text_scale = 10000").text_scale, 200.0);
         assert_eq!(from_text("text_scale = 1").text_scale, 50.0);
-    }
-
-    #[test]
-    fn the_file_goes_where_the_platform_keeps_such_things() {
-        // `platform_path` rather than `path`, deliberately: `path` answers the
-        // override when one is set, and another test in this binary sets it. A
-        // test that read `path` would pass or fail on the order they ran in.
-        let path = platform_path().expect("a home directory in a test environment");
-        assert!(
-            path.ends_with(std::path::Path::new(FOLDER).join(FILE)),
-            "{path:?}"
-        );
     }
 }
 

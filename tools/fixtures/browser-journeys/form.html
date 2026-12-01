@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Set a display name</title>
+<h1>Set a display name</h1>
+<form id="profile-form" action="confirmation.html" method="get" novalidate>
+  <label for="display-name">Display name</label>
+  <input id="display-name" name="name">
+  <button id="continue" type="submit">Continue</button>
+</form>
+<p id="feedback" aria-live="polite"></p>
+<script>
+  const form = document.querySelector("#profile-form");
+  form.addEventListener("submit", (event) => {
+    if (!document.querySelector("#display-name").value.trim()) {
+      event.preventDefault();
+      document.querySelector("#feedback").textContent = "Enter a display name.";
+    }
+  });
+</script>

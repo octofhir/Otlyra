@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
-use otlyra_gfx::{DisplayList, PaintTarget};
+use otlyra_gfx::{DisplayList, PaintTarget, kurbo::Affine};
 use otlyra_platform::{
     Cursor, FrameRequest, Key, LayerId, LayerRect, Modifiers, Painter, PainterWork, PlatformEvent,
     Scene, SceneLayer, Viewport, Waker, accesskit,
@@ -25,11 +25,13 @@ mod owner;
 use owner::{ClipboardState, ContentClipboard, await_surface, content_loop};
 
 use super::frame::{LAYER_CHROME, Scaled, scaled};
-use super::{Browser, SURFACE_CHROME, SURFACE_SYSTEM, Tab, TabId};
+use super::tab_organization::{self, Edit, OrganizedTab, Placement};
+use super::tab_tree::{self, Branch};
+use super::{Browser, SURFACE_CHROME, SURFACE_SYSTEM, Tab, TabGroup, TabGroupId, TabId};
 
 // Distinct from a content layer so replacing a loading placeholder is full damage.
 const LAYER_PLACEHOLDER: u64 = 4;
-const LAYER_TAB_DRAWER: u64 = 5;
+const LAYER_SIDEBAR: u64 = 5;
 
 /// Tab metadata for native chrome; navigation histories stay with the owner.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,6 +50,14 @@ pub struct WindowTab {
     pub navigation: Option<u64>,
     /// Whether a load remains in flight.
     pub loading: bool,
+    /// Whether this tab is pinned.
+    pub pinned: bool,
+    /// The pinned group, when the tab belongs to one.
+    pub group: Option<TabGroupId>,
+    /// The opener in the ordinary sidebar tree.
+    pub opener: Option<TabId>,
+    /// Whether descendants are folded in the sidebar.
+    pub branch_collapsed: bool,
     back: bool,
     forward: bool,
 }
@@ -62,6 +72,10 @@ impl WindowTab {
             system: tab.system,
             navigation: tab.navigation,
             loading,
+            pinned: tab.pinned,
+            group: tab.group,
+            opener: tab.opener,
+            branch_collapsed: tab.branch_collapsed,
             back: tab.can_go_back(),
             forward: tab.can_go_forward(),
         }
@@ -75,6 +89,10 @@ impl WindowTab {
             && self.system == tab.system
             && self.navigation == tab.navigation
             && self.loading == loading
+            && self.pinned == tab.pinned
+            && self.group == tab.group
+            && self.opener == tab.opener
+            && self.branch_collapsed == tab.branch_collapsed
             && self.back == tab.can_go_back()
             && self.forward == tab.can_go_forward()
     }
@@ -88,12 +106,46 @@ impl WindowTab {
     }
 }
 
+impl OrganizedTab for WindowTab {
+    fn tab_id(&self) -> TabId {
+        self.id
+    }
+
+    fn placement(&self) -> Placement {
+        Placement {
+            pinned: self.pinned,
+            group: self.group,
+        }
+    }
+
+    fn set_placement(&mut self, placement: Placement) {
+        self.pinned = placement.pinned;
+        self.group = placement.group;
+    }
+
+    fn branch(&self) -> Branch {
+        Branch {
+            opener: self.opener,
+            collapsed: self.branch_collapsed,
+        }
+    }
+
+    fn set_branch(&mut self, branch: Branch) {
+        self.opener = branch.opener;
+        self.branch_collapsed = branch.collapsed;
+    }
+}
+
 fn tab_labels(tabs: &[WindowTab]) -> Arc<[TabLabel]> {
     tabs.iter()
         .map(|tab| TabLabel {
             id: tab.id.0,
             title: tab.title.clone(),
             loading: tab.loading,
+            pinned: tab.pinned,
+            group: tab.group,
+            opener: tab.opener.map(|id| id.0),
+            branch_collapsed: tab.branch_collapsed,
         })
         .collect()
 }
@@ -101,7 +153,13 @@ fn tab_labels(tabs: &[WindowTab]) -> Arc<[TabLabel]> {
 fn labels_match(labels: &[TabLabel], tabs: &[WindowTab]) -> bool {
     labels.len() == tabs.len()
         && labels.iter().zip(tabs).all(|(label, tab)| {
-            label.id == tab.id.0 && label.title == tab.title && label.loading == tab.loading
+            label.id == tab.id.0
+                && label.title == tab.title
+                && label.loading == tab.loading
+                && label.pinned == tab.pinned
+                && label.group == tab.group
+                && label.opener == tab.opener.map(|id| id.0)
+                && label.branch_collapsed == tab.branch_collapsed
         })
 }
 
@@ -127,13 +185,19 @@ pub(super) enum NativeRequest {
 #[derive(Clone)]
 enum Intent {
     Open(Tab),
-    Close(TabId, Option<Tab>),
+    Close(TabId, Tab),
     Select(TabId),
-    Move(TabId, usize),
+    Move(TabId, TabId),
+    Organize(Edit),
 }
 
 impl Intent {
-    fn project(&self, tabs: &mut Arc<Vec<WindowTab>>, active: &mut usize) {
+    fn project(
+        &self,
+        tabs: &mut Arc<Vec<WindowTab>>,
+        groups: &mut Arc<Vec<TabGroup>>,
+        active: &mut usize,
+    ) {
         match self {
             Self::Open(tab) => {
                 Arc::make_mut(tabs).push(WindowTab::from_tab(tab, false));
@@ -142,9 +206,10 @@ impl Intent {
             Self::Close(id, replacement) => {
                 if let Some(index) = tabs.iter().position(|tab| tab.id == *id) {
                     let tabs = Arc::make_mut(tabs);
+                    tab_tree::detach(tabs, index);
                     tabs.remove(index);
-                    if let Some(tab) = replacement {
-                        tabs.push(WindowTab::from_tab(tab, false));
+                    if tabs.is_empty() {
+                        tabs.push(WindowTab::from_tab(replacement, false));
                     }
                     if index < *active {
                         *active -= 1;
@@ -158,16 +223,17 @@ impl Intent {
                 }
             }
             Self::Move(id, to) => {
-                let selected = tabs.get(*active).map(|tab| tab.id);
-                if let Some(from) = tabs.iter().position(|tab| tab.id == *id) {
-                    let tabs = Arc::make_mut(tabs);
-                    let tab = tabs.remove(from);
-                    tabs.insert((*to).min(tabs.len()), tab);
-                    *active = tabs
-                        .iter()
-                        .position(|tab| Some(tab.id) == selected)
-                        .unwrap_or(0);
+                if let Some(index) = tabs.iter().position(|tab| tab.id == *to) {
+                    tab_organization::move_tab(
+                        Arc::make_mut(tabs).as_mut_slice(),
+                        active,
+                        *id,
+                        index,
+                    );
                 }
+            }
+            Self::Organize(edit) => {
+                edit.apply(Arc::make_mut(tabs).as_mut_slice(), groups, active);
             }
         }
     }
@@ -180,11 +246,13 @@ impl Intent {
             }
             Self::Close(id, replacement) => {
                 if let Some(index) = browser.tab_index(*id) {
+                    let last = browser.tabs.len() == 1;
                     browser.close_tab(index);
-                    if let Some(tab) = replacement {
+                    if last {
                         // The shell allocated this identity before the owner
                         // closed its last tab; no document uses the replacement.
-                        browser.tabs[0] = tab.clone();
+                        browser.tabs[0] = replacement.clone();
+                        browser.sync_world();
                     }
                 }
             }
@@ -193,7 +261,12 @@ impl Intent {
                     browser.select_tab(index);
                 }
             }
-            Self::Move(id, to) => browser.move_tab(*id, *to),
+            Self::Move(id, to) => {
+                if let Some(index) = browser.tab_index(*to) {
+                    browser.move_tab(*id, index);
+                }
+            }
+            Self::Organize(edit) => browser.organize_tabs(edit),
         }
     }
 }
@@ -203,6 +276,7 @@ struct InitialChrome {
     appearance: Option<otlyra_platform::ColorScheme>,
     zoom: f32,
     bookmark: crate::ui::Bookmarked,
+    groups: Arc<Vec<TabGroup>>,
 }
 
 struct ChromeInput {
@@ -258,6 +332,7 @@ struct Input {
     chrome: Option<ChromeInput>,
     action: UiAction,
     event: Option<PlatformEvent>,
+    position: Option<(f64, f64)>,
     clipboard: Option<Option<String>>,
     system_index: Option<usize>,
 }
@@ -287,6 +362,7 @@ impl std::ops::Deref for Snapshot {
 struct SnapshotMetadata {
     serial: u64,
     tabs: Arc<Vec<WindowTab>>,
+    groups: Arc<Vec<TabGroup>>,
     active: usize,
     window_visible: bool,
     labels: Arc<[TabLabel]>,
@@ -313,7 +389,7 @@ struct SnapshotMetadata {
 }
 
 struct BlankScene {
-    viewport: Viewport,
+    geometry: ContentGeometry,
     theme: crate::widget::theme::Theme,
     error: Option<String>,
     list: Arc<DisplayList>,
@@ -321,8 +397,51 @@ struct BlankScene {
 
 struct ContentFrame {
     tab: Option<TabId>,
-    viewport: Viewport,
+    geometry: ContentGeometry,
     layers: Vec<(LayerId, u64, LayerRect)>,
+}
+
+/// One device-aligned boundary for layout, painting, input and accessibility.
+/// The content owner continues to work in its own zero-based coordinates.
+#[derive(Clone, Copy, PartialEq)]
+struct ContentGeometry {
+    window: Viewport,
+    left: u32,
+}
+
+impl ContentGeometry {
+    fn new(window: Viewport, sidebar_width: f64) -> Self {
+        let left = ((sidebar_width * window.scale_factor).round() as u32)
+            .min(window.width.saturating_sub(1));
+        Self { window, left }
+    }
+
+    fn viewport(self) -> Viewport {
+        Viewport::new(
+            self.window.width - self.left,
+            self.window.height,
+            self.window.scale_factor,
+        )
+    }
+
+    fn logical_left(self) -> f64 {
+        f64::from(self.left) / self.window.scale_factor
+    }
+
+    fn place(self, mut rect: LayerRect) -> LayerRect {
+        rect.x = rect.x.saturating_add(self.left);
+        rect
+    }
+
+    fn transform(self, scale: f64) -> Affine {
+        Affine::translate((f64::from(self.left), 0.0)) * Affine::scale(scale)
+    }
+}
+
+struct PlacedList {
+    source: Arc<DisplayList>,
+    transform: Affine,
+    list: Arc<DisplayList>,
 }
 
 /// A native window's chrome and the channel to its content owner.
@@ -337,6 +456,7 @@ pub struct WindowBrowser {
     mailbox: Arc<Mutex<Mailbox>>,
     snapshot: Snapshot,
     tabs: Arc<Vec<WindowTab>>,
+    groups: Arc<Vec<TabGroup>>,
     labels: Arc<[TabLabel]>,
     active: usize,
     pending: VecDeque<(u64, Intent)>,
@@ -350,6 +470,7 @@ pub struct WindowBrowser {
     cursor: Cursor,
     traversal_forward: bool,
     interface: bool,
+    geometry: ContentGeometry,
     chrome_device: Option<Scaled>,
     chrome_epoch: u64,
     sidebar_device: Option<Scaled>,
@@ -358,9 +479,9 @@ pub struct WindowBrowser {
     blank: Option<BlankScene>,
     blank_epoch: u64,
     scenes: HashMap<TabId, (Viewport, Scene)>,
-    scene_device: HashMap<(TabId, LayerId), Option<Scaled>>,
+    scene_device: HashMap<(TabId, LayerId), Option<PlacedList>>,
     composed_content: Option<ContentFrame>,
-    presented_content: Option<(TabId, Viewport)>,
+    presented_content: Option<(TabId, ContentGeometry)>,
     invalidated: HashMap<TabId, u64>,
     accessibility_dirty: bool,
     accessibility_tree: crate::a11y::WindowTree,
@@ -475,6 +596,7 @@ impl WindowBrowser {
                             appearance: browser.window_appearance(),
                             zoom: browser.zoom,
                             bookmark: browser.ui.bookmark,
+                            groups: Arc::clone(&browser.tab_groups),
                         },
                     ))
                     .is_err()
@@ -528,6 +650,7 @@ impl WindowBrowser {
         let tabs = Arc::new(tabs);
         let labels = tab_labels(&tabs);
         let mut ui = BrowserUi::new();
+        ui.set_tab_groups(Arc::clone(&chrome.groups));
         ui.set_theme(chrome.theme.clone());
         ui.zoom = chrome.zoom;
         ui.bookmark = chrome.bookmark;
@@ -541,6 +664,7 @@ impl WindowBrowser {
             metadata: Arc::new(SnapshotMetadata {
                 serial: 0,
                 tabs: Arc::clone(&tabs),
+                groups: Arc::clone(&chrome.groups),
                 active,
                 window_visible,
                 labels: Arc::default(),
@@ -579,6 +703,7 @@ impl WindowBrowser {
             content_chrome: snapshot.content_chrome,
             snapshot,
             tabs,
+            groups: chrome.groups,
             labels,
             active,
             pending: VecDeque::new(),
@@ -590,6 +715,7 @@ impl WindowBrowser {
             cursor: Cursor::Default,
             traversal_forward: true,
             interface,
+            geometry: ContentGeometry::new(viewport, 0.0),
             chrome_device: None,
             chrome_epoch: 0,
             sidebar_device: None,
@@ -676,6 +802,31 @@ impl WindowBrowser {
         chrome: bool,
         system_index: Option<usize>,
     ) {
+        let event = event.map(|event| match event {
+            PlatformEvent::PointerMoved { x, y } => PlatformEvent::PointerMoved {
+                x: x - self.geometry.logical_left(),
+                y,
+            },
+            event => event,
+        });
+        // A click can follow a sidebar resize without a new pointer move.
+        // Give that event its point in the geometry that was actually drawn.
+        let position = (self.geometry.left != 0
+            && matches!(
+                event,
+                Some(
+                    PlatformEvent::PointerPressed { .. }
+                        | PlatformEvent::PointerReleased
+                        | PlatformEvent::ContextMenuRequested
+                        | PlatformEvent::Scroll { .. }
+                )
+            ))
+        .then(|| {
+            (
+                self.pointer.0 - self.geometry.logical_left(),
+                self.pointer.1,
+            )
+        });
         self.serial += 1;
         self.focus_serial = self.serial;
         let tab = self.tabs[self.active].id;
@@ -725,6 +876,7 @@ impl WindowBrowser {
             }),
             action,
             event,
+            position,
             clipboard,
             system_index,
         });
@@ -759,7 +911,7 @@ impl WindowBrowser {
             UiAction::CloseTab(index) => self
                 .tabs
                 .get(*index)
-                .map(|tab| Intent::Close(tab.id, (self.tabs.len() == 1).then(Tab::blank))),
+                .map(|tab| Intent::Close(tab.id, Tab::blank())),
             UiAction::SelectTab(index) => self.tabs.get(*index).map(|tab| Intent::Select(tab.id)),
             UiAction::SelectTabId(id) => {
                 if !self.tabs.iter().any(|tab| tab.id == TabId(*id)) {
@@ -771,17 +923,20 @@ impl WindowBrowser {
                 if !self.tabs.iter().any(|tab| tab.id == TabId(*id)) {
                     return;
                 }
-                Some(Intent::Close(
-                    TabId(*id),
-                    (self.tabs.len() == 1).then(Tab::blank),
-                ))
+                Some(Intent::Close(TabId(*id), Tab::blank()))
             }
-            UiAction::MoveTab { id, to } => Some(Intent::Move(TabId(*id), *to)),
-            _ => None,
+            UiAction::MoveTab { id, to } => self
+                .tabs
+                .get((*to).min(self.tabs.len() - 1))
+                .map(|target| Intent::Move(TabId(*id), target.id)),
+            action => Edit::from_ui(action, &self.groups).map(Intent::Organize),
         };
         let old_active = self.tabs[self.active].id;
+        let keep_tab_focus =
+            matches!(action, UiAction::SelectTabId(id) if self.ui.sidebar_tab_focused(id));
         if let Some(intent) = &intent {
-            intent.project(&mut self.tabs, &mut self.active);
+            intent.project(&mut self.tabs, &mut self.groups, &mut self.active);
+            self.ui.set_tab_groups(Arc::clone(&self.groups));
             if !labels_match(&self.labels, &self.tabs) {
                 self.labels = tab_labels(&self.tabs);
             }
@@ -789,12 +944,16 @@ impl WindowBrowser {
                 self.ui.dismiss_popup();
                 self.ui.close_find();
                 self.ui.address.set_text(self.tabs[self.active].url.clone());
-                self.chrome_focused = self.tabs[self.active].url.is_empty();
+                self.chrome_focused = keep_tab_focus || self.tabs[self.active].url.is_empty();
                 self.content_chrome = self.tabs[self.active].system.is_some();
-                if self.chrome_focused {
-                    self.ui.focus_address();
-                } else {
-                    self.ui.blur();
+                // Enter on a tab is not the same as a click: stay in the
+                // keyboard's row so further traversal still works.
+                if !keep_tab_focus {
+                    if self.chrome_focused {
+                        self.ui.focus_address();
+                    } else {
+                        self.ui.blur();
+                    }
                 }
             }
         }
@@ -888,20 +1047,25 @@ impl WindowBrowser {
                 } else {
                     full_damage(&mut scene);
                 }
-                self.scene_device.retain(|(id, _), _| *id != tab);
+                self.scene_device.retain(|(id, layer), _| {
+                    *id != tab || scene.layers.iter().any(|entry| entry.id == *layer)
+                });
                 self.scenes.insert(tab, (snapshot.viewport, scene));
             }
             let pending_before = self.pending.len();
             self.pending.retain(|(serial, _)| *serial > snapshot.serial);
             if !Arc::ptr_eq(&self.snapshot.tabs, &snapshot.tabs)
+                || !Arc::ptr_eq(&self.snapshot.groups, &snapshot.groups)
                 || self.snapshot.active != snapshot.active
                 || pending_before != self.pending.len()
             {
                 self.tabs = Arc::clone(&snapshot.tabs);
+                self.groups = Arc::clone(&snapshot.groups);
                 self.active = snapshot.active;
                 for (_, intent) in &self.pending {
-                    intent.project(&mut self.tabs, &mut self.active);
+                    intent.project(&mut self.tabs, &mut self.groups, &mut self.active);
                 }
+                self.ui.set_tab_groups(Arc::clone(&self.groups));
                 if Arc::ptr_eq(&self.tabs, &snapshot.tabs) {
                     self.labels = Arc::clone(&snapshot.labels);
                 } else if !labels_match(&self.labels, &self.tabs) {
@@ -968,7 +1132,11 @@ impl WindowBrowser {
                     && current_context.0 == tab
                     && let Some((at, rows)) = &snapshot.context
                 {
-                    self.ui.open_context_menu(at.0, at.1, rows.clone());
+                    self.ui.open_context_menu(
+                        at.0 + self.geometry.logical_left(),
+                        at.1,
+                        rows.clone(),
+                    );
                     self.visible_dirty = true;
                 } else {
                     self.dismiss_content_menu();
@@ -1070,6 +1238,11 @@ impl WindowBrowser {
         }
     }
 
+    fn content_geometry(&self, window: Viewport) -> ContentGeometry {
+        let width = self.ui.sidebar_width(window.logical_width());
+        ContentGeometry::new(window, width)
+    }
+
     fn select(&mut self, index: usize) {
         self.apply(UiAction::SelectTab(index));
     }
@@ -1084,7 +1257,7 @@ impl WindowBrowser {
 }
 
 impl WindowBrowser {
-    /// Use the animated tab drawer in the visible browser window.
+    /// Place vertical tabs alongside the content in the visible browser window.
     pub fn use_sidebar_tabs(&mut self) {
         self.ui
             .enable_sidebar(otlyra_platform::prefers_reduced_motion());
@@ -1102,8 +1275,7 @@ impl Drop for WindowBrowser {
 impl Painter for WindowBrowser {
     fn handle_event(&mut self, event: PlatformEvent) -> FrameRequest {
         let pointer = self.pointer;
-        let popup =
-            self.ui.popup_open() || self.ui.pointer_captured() || self.ui.sidebar_owns_pointer();
+        let popup = self.ui.popup_open() || self.ui.pointer_captured();
         let before = (
             self.chrome_focused,
             self.ui.focused(),
@@ -1120,7 +1292,10 @@ impl Painter for WindowBrowser {
             self.ui.find.clone(),
             self.ui.popup_open(),
         );
-        let hover = matches!(event, PlatformEvent::PointerMoved { x, y } if pointer != (x, y) && (popup || self.interface && (pointer.1 < UI_HEIGHT || y < UI_HEIGHT || self.ui.sidebar_owns_pointer() || self.ui.sidebar_animating())));
+        let hover = matches!(event, PlatformEvent::PointerMoved { x, y }
+        if pointer != (x, y) && (popup || self.interface && (
+            pointer.1 < UI_HEIGHT || y < UI_HEIGHT || self.ui.sidebar_hover_changed(pointer, (x, y))
+        )));
         if self.visible_dirty
             || before != after
             || hover
@@ -1149,8 +1324,7 @@ impl Painter for WindowBrowser {
         if (self.tabs[self.active].id == self.snapshot.tabs[self.snapshot.active].id
             && self.snapshot.window_visible
             && self.snapshot.next == FrameRequest::Vsync)
-            || self.tabs.iter().any(|tab| tab.loading)
-            || self.ui.sidebar_animating()
+            || self.ui.sidebar_spinner_animates() && self.tabs.iter().any(|tab| tab.loading)
         {
             FrameRequest::Vsync
         } else {
@@ -1185,9 +1359,11 @@ impl Painter for WindowBrowser {
             PlatformEvent::Woken => {}
             PlatformEvent::SurfaceReady(viewport) | PlatformEvent::Resized(viewport) => {
                 self.dismiss_content_menu();
-                self.request_frame(viewport);
+                let geometry = self.content_geometry(viewport);
+                self.request_frame(geometry.viewport());
                 if matches!(event, PlatformEvent::SurfaceReady(_)) {
-                    let _ = self.sender.send(Command::SurfaceReady(viewport));
+                    self.geometry = geometry;
+                    let _ = self.sender.send(Command::SurfaceReady(geometry.viewport()));
                 }
             }
             PlatformEvent::PointerMoved { x, y } => {
@@ -1218,14 +1394,28 @@ impl Painter for WindowBrowser {
             }
             PlatformEvent::PointerReleased => {
                 let owned = self.ui.pointer_captured();
-                self.ui.pointer_released();
-                if self.content_pressed || !owned {
+                let sidebar = self.ui.sidebar_owns_pointer();
+                let drop_action = self.ui.pointer_released();
+                if !matches!(drop_action, UiAction::None) {
+                    self.apply(drop_action);
+                }
+                if self.content_pressed || !owned && !sidebar {
                     self.send(None, UiAction::None, Some(event), false, None);
                 }
+                self.visible_dirty |= sidebar || self.ui.sidebar_enabled() && owned;
                 self.content_pressed = false;
             }
             PlatformEvent::ContextMenuRequested => {
                 self.ui.dismiss_popup();
+                if self.ui.sidebar_owns_pointer() {
+                    self.dismiss_content_menu();
+                    self.visible_dirty = true;
+                    if self.ui.open_sidebar_menu(&mut self.text) {
+                        self.chrome_focused = true;
+                        self.apply(UiAction::None);
+                    }
+                    return;
+                }
                 self.context_source = Some(self.content_context());
                 self.send(None, UiAction::None, Some(event), false, None);
                 self.context_serial = Some(self.serial);
@@ -1251,17 +1441,7 @@ impl Painter for WindowBrowser {
                     && modifiers.shift
                     && matches!(key, Key::Character('s' | 'S'))
                 {
-                    self.ui.toggle_sidebar();
-                    self.visible_dirty = true;
-                } else if self.interface
-                    && key == Key::Escape
-                    && !self.ui.popup_open()
-                    && !self.ui.address_focused()
-                    && !self.ui.address_wants_keyboard()
-                    && !self.ui.pointer_captured()
-                    && self.ui.dismiss_sidebar()
-                {
-                    self.visible_dirty = true;
+                    self.visible_dirty = self.ui.toggle_sidebar();
                 } else if modifiers.control
                     && !modifiers.command
                     && !modifiers.alt
@@ -1342,13 +1522,17 @@ impl Painter for WindowBrowser {
                     self.send(None, UiAction::None, Some(event), false, None);
                 }
             }
+            PlatformEvent::Scroll { y, modifiers, .. }
+                if self.interface && self.ui.sidebar_owns_pointer() && !self.content_pressed =>
+            {
+                if !self.ui.popup_open() && !modifiers.is_accelerator() {
+                    self.visible_dirty |= self.ui.scroll_sidebar(y);
+                }
+            }
             PlatformEvent::Scroll {
                 x, y, modifiers, ..
             } if !modifiers.is_accelerator() && self.ui.owns_pointer() && self.interface => {
-                if !self.ui.popup_open() && self.ui.sidebar_owns_pointer() {
-                    self.ui.scroll_sidebar(y);
-                    self.visible_dirty = true;
-                } else if self.pointer.1 < crate::ui::TAB_STRIP_HEIGHT && !self.ui.popup_open() {
+                if self.pointer.1 < crate::ui::TAB_STRIP_HEIGHT && !self.ui.popup_open() {
                     self.ui
                         .scroll_tabs_by(if x.abs() > y.abs() { x } else { y });
                 }
@@ -1416,7 +1600,6 @@ impl Painter for WindowBrowser {
             }
             _ => {
                 if matches!(event, PlatformEvent::PointerPressed { .. }) {
-                    self.visible_dirty |= self.ui.dismiss_sidebar();
                     self.content_pressed = true;
                     self.content_chrome = self.tabs[self.active].system.is_some()
                         || self.snapshot.picking
@@ -1495,6 +1678,8 @@ impl Painter for WindowBrowser {
         } else {
             None
         };
+        self.accessibility_tree
+            .set_content_x(self.geometry.logical_left());
         self.accessibility_tree.update(
             chrome,
             described,
@@ -1519,10 +1704,10 @@ impl Painter for WindowBrowser {
         if !presented {
             return;
         }
-        self.presented_content = frame.tab.map(|tab| (tab, frame.viewport));
+        self.presented_content = frame.tab.map(|tab| (tab, frame.geometry));
         if let Some(tab) = frame.tab
             && let Some((viewport, scene)) = self.scenes.get_mut(&tab)
-            && *viewport == frame.viewport
+            && *viewport == frame.geometry.viewport()
         {
             for layer in &mut scene.layers {
                 if frame.layers.contains(&(layer.id, layer.epoch, layer.rect)) {
@@ -1544,6 +1729,15 @@ impl Painter for WindowBrowser {
 
     fn compose(&mut self, viewport: Viewport) -> Option<Scene> {
         self.receive();
+        let geometry = self.content_geometry(viewport);
+        if self.geometry.left != geometry.left
+            || self.geometry.logical_left() != geometry.logical_left()
+        {
+            self.dismiss_content_menu();
+            self.accessibility_dirty = true;
+        }
+        self.geometry = geometry;
+        let content = geometry.viewport();
         self.frame_has_content = self.scenes.contains_key(&self.tabs[self.active].id);
         if !self.first_content_composed && self.frame_has_content {
             if let Some(trace) = &self.mailbox.lock().unwrap().startup {
@@ -1551,7 +1745,7 @@ impl Painter for WindowBrowser {
             }
             self.first_content_composed = true;
         }
-        self.request_frame(viewport);
+        self.request_frame(content);
         let tab_id = self.tabs[self.active].id;
         // Hidden tabs keep their published scene. A temporary scaled copy only
         // helps while a tab is the one actually being presented.
@@ -1572,30 +1766,39 @@ impl Painter for WindowBrowser {
                         copy_layer(
                             layer,
                             *old,
-                            viewport,
+                            geometry,
                             self.scene_device.entry((tab_id, layer.id)).or_default(),
                         )
                     })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if self.presented_content != Some((tab_id, viewport)) {
+        if self.presented_content != Some((tab_id, geometry)) {
             for layer in &mut layers {
                 layer.dirty = None;
             }
         }
         self.composed_content = Some(ContentFrame {
             tab: self.frame_has_content.then_some(tab_id),
-            viewport,
-            layers: layers
-                .iter()
-                .map(|layer| (layer.id, layer.epoch, layer.rect))
-                .collect(),
+            geometry,
+            // Acknowledgements describe the source scene, not its shifted copy.
+            layers: self
+                .scenes
+                .get(&tab_id)
+                .filter(|(viewport, _)| *viewport == content)
+                .map(|(_, scene)| {
+                    scene
+                        .layers
+                        .iter()
+                        .map(|layer| (layer.id, layer.epoch, layer.rect))
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         if layers.is_empty() {
             let error = self.tabs[self.active].error.clone();
             if self.blank.as_ref().is_none_or(|cached| {
-                cached.viewport != viewport
+                cached.geometry != geometry
                     || cached.theme != self.snapshot.theme
                     || cached.error != error
             }) {
@@ -1603,15 +1806,15 @@ impl Painter for WindowBrowser {
                 crate::ui::paint_blank_page(
                     &mut list,
                     &self.snapshot.theme,
-                    viewport.logical_width(),
-                    viewport.logical_height(),
+                    content.logical_width(),
+                    content.logical_height(),
                     error.as_deref(),
                     self.mark.as_ref(),
                     &mut self.text,
                 );
-                list.transform(otlyra_gfx::kurbo::Affine::scale(viewport.scale_factor));
+                list.transform(geometry.transform(viewport.scale_factor));
                 self.blank = Some(BlankScene {
-                    viewport,
+                    geometry,
                     theme: self.snapshot.theme.clone(),
                     error,
                     list: Arc::new(list),
@@ -1627,9 +1830,9 @@ impl Painter for WindowBrowser {
             layers.push(SceneLayer {
                 id: LayerId(LAYER_PLACEHOLDER),
                 rect: LayerRect {
-                    x: 0,
+                    x: geometry.left,
                     y: top,
-                    width: viewport.width,
+                    width: content.width,
                     height: viewport.height.saturating_sub(top),
                 },
                 epoch: self.blank_epoch,
@@ -1672,13 +1875,11 @@ impl Painter for WindowBrowser {
                 let x = device(rect.x).min(viewport.width);
                 let y = device(rect.y).min(viewport.height);
                 layers.push(SceneLayer {
-                    id: LayerId(LAYER_TAB_DRAWER),
+                    id: LayerId(LAYER_SIDEBAR),
                     rect: LayerRect {
                         x,
                         y,
-                        width: device(rect.x + rect.width)
-                            .min(viewport.width)
-                            .saturating_sub(x),
+                        width: geometry.left.saturating_sub(x),
                         height: device(rect.y + rect.height)
                             .min(viewport.height)
                             .saturating_sub(y),
@@ -1690,13 +1891,18 @@ impl Painter for WindowBrowser {
                     dirty: None,
                 });
             }
+            let overlay = self.ui.chrome_overlays_page();
             layers.push(SceneLayer {
                 id: LayerId(LAYER_CHROME),
                 rect: LayerRect {
-                    x: 0,
+                    x: if overlay { 0 } else { geometry.left },
                     y: 0,
-                    width: viewport.width,
-                    height: if self.ui.chrome_overlays_page() {
+                    width: if overlay {
+                        viewport.width
+                    } else {
+                        content.width
+                    },
+                    height: if overlay {
                         viewport.height
                     } else {
                         ((UI_HEIGHT * viewport.scale_factor).round() as u32).min(viewport.height)
@@ -1723,15 +1929,30 @@ impl Painter for WindowBrowser {
 fn copy_layer(
     layer: &SceneLayer,
     old: Viewport,
-    viewport: Viewport,
-    cache: &mut Option<Scaled>,
+    geometry: ContentGeometry,
+    cache: &mut Option<PlacedList>,
 ) -> SceneLayer {
+    let viewport = geometry.viewport();
     let ratio = viewport.scale_factor / old.scale_factor;
-    let list = if ratio == 1.0 {
+    let transform = geometry.transform(ratio);
+    let list = if transform == Affine::IDENTITY {
         *cache = None;
         Arc::clone(&layer.list)
+    } else if let Some(placed) = cache
+        && placed.transform == transform
+        && Arc::ptr_eq(&placed.source, &layer.list)
+    {
+        Arc::clone(&placed.list)
     } else {
-        scaled(cache, Arc::clone(&layer.list), ratio)
+        let mut list = (*layer.list).clone();
+        list.transform(transform);
+        let list = Arc::new(list);
+        *cache = Some(PlacedList {
+            source: Arc::clone(&layer.list),
+            transform,
+            list: Arc::clone(&list),
+        });
+        list
     };
     let x = ((f64::from(layer.rect.x) * ratio).round() as u32).min(viewport.width);
     let y = ((f64::from(layer.rect.y) * ratio).round() as u32).min(viewport.height);
@@ -1744,14 +1965,15 @@ fn copy_layer(
     };
     SceneLayer {
         id: layer.id,
-        rect,
+        rect: geometry.place(rect),
         epoch: layer.epoch,
         list,
         offsets: layer.offsets.iter().map(|offset| *offset * ratio).collect(),
         background: layer.background,
         dirty: (old == viewport && rect == layer.rect)
             .then_some(layer.dirty)
-            .flatten(),
+            .flatten()
+            .map(|dirty| geometry.place(dirty)),
     }
 }
 

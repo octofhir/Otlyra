@@ -10,12 +10,15 @@ use std::collections::HashSet;
 use crate::page::PageScene;
 use crate::ui::{ContextCommand, ContextRow, UI_HEIGHT, UiAction};
 
+use super::tab_organization::Edit;
 use super::{Browser, SURFACE_CHROME, SURFACE_INSPECTOR, SURFACE_PAGE, TabId, ZoomStep};
 
 /// What an open context menu was asked about.
 pub(super) struct ContextTarget {
     /// Where the press landed, in window logical pixels.
     at: (f64, f64),
+    /// The tab whose document supplied the menu.
+    tab: TabId,
     /// The link under it, resolved, if it landed on one.
     link: Option<String>,
 }
@@ -34,6 +37,12 @@ impl Browser {
             | UiAction::ToggleMenu
             | UiAction::ToggleSidebar
             | UiAction::DismissPopup
+            | UiAction::ShowTabActions(_)
+            | UiAction::ShowTabGroupActions(_)
+            | UiAction::BeginRenameTabGroup(_)
+            | UiAction::RenameGroupHit(_)
+            | UiAction::CommitRenameTabGroup
+            | UiAction::PageTabGroupChoices(_)
             | UiAction::ScrollTabs(_) => {}
             UiAction::FindStep(forward) => self.step_match(forward),
             UiAction::ResetZoom => self.step_zoom(ZoomStep::Reset),
@@ -67,6 +76,17 @@ impl Browser {
                 }
             }
             UiAction::MoveTab { id, to } => self.move_tab(TabId(id), to),
+            action @ (UiAction::SetTabPinned(..)
+            | UiAction::CreateTabGroup(_)
+            | UiAction::RenameTabGroup(..)
+            | UiAction::MoveTabToGroup(..)
+            | UiAction::SetTabGroupCollapsed(..)
+            | UiAction::SetTabBranchCollapsed(..)
+            | UiAction::RemoveTabGroup(_)) => {
+                if let Some(edit) = Edit::from_ui(&action, &self.tab_groups) {
+                    self.organize_tabs(&edit);
+                }
+            }
             UiAction::Reload => self.reload(),
             UiAction::Context(command) => self.apply_context(command),
             UiAction::LeaveChrome(forward) => self.hand_keyboard_to_the_page(forward),
@@ -198,10 +218,14 @@ impl Browser {
     /// copy of a fact the browser already holds.
     pub(super) fn context_menu_requested(&mut self) {
         let (x, y) = self.pointer;
-        // The interface has its own menu and the panel has none: a press for a
-        // menu that lands on either dismisses whatever is open and stops there,
-        // rather than offering the page's rows over something that is not a page.
         self.ui.dismiss_popup();
+        if self.ui.sidebar_owns_pointer() {
+            self.context_target = None;
+            if self.ui.open_sidebar_menu(&mut self.text) {
+                self.activate_surface(SURFACE_CHROME);
+            }
+            return;
+        }
         if !self.interface && y < UI_HEIGHT {
             return;
         }
@@ -237,7 +261,11 @@ impl Browser {
         rows.push(ContextRow::Command(ContextCommand::SelectAll, true));
         rows.push(ContextRow::Command(ContextCommand::InspectElement, true));
 
-        self.context_target = Some(ContextTarget { at: (x, y), link });
+        self.context_target = Some(ContextTarget {
+            at: (x, y),
+            tab: self.active_id(),
+            link,
+        });
         self.ui.open_context_menu(x, y, rows);
         self.activate_surface(SURFACE_CHROME);
     }
@@ -252,9 +280,10 @@ impl Browser {
         };
         match command {
             ContextCommand::OpenLinkInNewTab => {
-                if let Some(url) = target.link {
-                    self.new_tab();
-                    self.navigate(&url);
+                if target.tab == self.active_id()
+                    && let Some(url) = target.link
+                {
+                    self.open_link_in_new_tab(target.tab, &url);
                 }
             }
             ContextCommand::CopyLinkAddress => {

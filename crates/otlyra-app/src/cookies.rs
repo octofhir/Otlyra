@@ -139,21 +139,18 @@ impl CookieStore {
     /// Never fails. A file that is not there is a browser nobody has been signed
     /// in with; a file that cannot be read is a warning and an empty jar, because
     /// refusing to start over a cookie file would be refusing to start.
-    pub fn persist(&mut self) {
+    pub fn persist(&mut self, directory: &std::path::Path) {
         if self.file.is_some() {
             return;
         }
-        let Some(file) = file_path(FILE) else {
-            tracing::warn!("nowhere to keep cookies; sessions will not survive this run");
-            return;
-        };
+        let file = directory.join(FILE);
+        let plain = directory.join(PLAIN_FILE);
         // What is on disk decides whether a key is needed *now*. A browser nobody
         // has signed in with has no file to open, and asking the keychain to
         // unlock nothing is a dialog in front of somebody for no reason. The key
         // is fetched by the first flush that has something to write.
         let existing = std::fs::read(&file).ok();
-        let plain_to_take_over = file_path(PLAIN_FILE).is_some_and(|plain| plain.exists());
-        if existing.is_none() && !plain_to_take_over {
+        if existing.is_none() && !plain.exists() {
             self.file = Some(file);
             return;
         }
@@ -201,7 +198,7 @@ impl CookieStore {
         // to do.
         self.written = revision;
         self.file = Some(file);
-        self.take_over_from_a_plain_file();
+        self.migrate_plain(&plain);
     }
 
     /// The key, fetched from the keychain the first time anything needs it.
@@ -221,13 +218,6 @@ impl CookieStore {
     /// and only then remove. A removal before a successful write would lose the
     /// sessions; leaving the plain file behind would keep a readable copy of
     /// exactly what was just sealed.
-    fn take_over_from_a_plain_file(&mut self) {
-        let Some(plain) = file_path(PLAIN_FILE) else {
-            return;
-        };
-        self.migrate_plain(&plain);
-    }
-
     fn migrate_plain(&mut self, plain: &std::path::Path) {
         let Ok(text) = std::fs::read_to_string(plain) else {
             return;
@@ -367,11 +357,6 @@ impl Drop for CookieStore {
             tracing::warn!("pending cookies could not be persisted at shutdown");
         }
     }
-}
-
-/// Where one of the browser's own files lives, when there is anywhere.
-fn file_path(name: &str) -> Option<PathBuf> {
-    Some(crate::preferences::directory()?.join(name))
 }
 
 /// What the cookies surface reports.

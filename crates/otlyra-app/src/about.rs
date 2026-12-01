@@ -12,8 +12,8 @@ use otlyra_text::TextEngine;
 use crate::widget::controls;
 use crate::widget::theme::Theme;
 use crate::widget::{
-    Align, Child, Cx, Described, Event, Flex, Focus, FocusId, Gap, Insets, Label, Padding,
-    Paragraph, Rect, Size, Stack, fill_rounded,
+    Align, Background, Child, Cx, Described, Event, Flex, Focus, FocusId, Gap, Insets, Label,
+    Overflow, Padding, Paragraph, Rect, Scroll, Size, Stack, fill_rounded,
 };
 
 /// What this build is called.
@@ -26,12 +26,14 @@ pub enum Action {
     None,
     /// Go to the settings.
     OpenSettings,
+    /// Copy the example command, without running it.
+    CopyCommand(&'static str),
 }
 
 /// Everything this page's appearance is a function of: where it was put, where
 /// the pointer is — the one button on it lights up under it — and what holds the
 /// keyboard, which is what draws the ring.
-type Appearance = (Rect, (f64, f64), Option<FocusId>);
+type Appearance = (Rect, (f64, f64), Option<FocusId>, f64);
 
 /// The about page.
 pub struct AboutSurface {
@@ -40,6 +42,9 @@ pub struct AboutSurface {
     pointer: (f64, f64),
     focused: Option<FocusId>,
     focus: Focus,
+    automation: bool,
+    scroll: f64,
+    overflow: Overflow,
     /// What the last built list was built from, and the list itself.
     ///
     /// This page is a fixed set of facts about the build, so it is built once
@@ -64,6 +69,9 @@ impl AboutSurface {
             pointer: (-1.0, -1.0),
             focused: None,
             focus: Focus::default(),
+            automation: false,
+            scroll: 0.0,
+            overflow: Overflow::default(),
             cache: None,
             builds: 0,
             root: None,
@@ -87,6 +95,21 @@ impl AboutSurface {
     /// Relinquish the keyboard when another surface becomes active.
     pub fn blur(&mut self) {
         self.focused = None;
+    }
+
+    /// These two local pages share the event loop, not their last widget tree.
+    pub(crate) fn show_automation(&mut self, automation: bool) {
+        if self.automation != automation {
+            self.automation = automation;
+            self.scroll = 0.0;
+            self.focused = None;
+            self.cache = None;
+            self.root = None;
+        }
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: f64) {
+        self.scroll = (self.scroll + delta).clamp(0.0, self.overflow.get());
     }
 
     /// Draw from `theme` from the next frame on. The cache does not key on the
@@ -155,6 +178,10 @@ impl AboutSurface {
             Key::Enter | Key::Character(' ') if self.focused.is_some() => {
                 Some(self.offer(&Event::Activate, text))
             }
+            Key::PageDown | Key::PageUp if self.automation => {
+                self.scroll_by(if key == Key::PageDown { 176.0 } else { -176.0 });
+                Some(Action::None)
+            }
             _ => None,
         }
     }
@@ -194,7 +221,7 @@ impl AboutSurface {
 
     /// Paint the page into `rect`, in window coordinates.
     pub fn build_display_list(&mut self, rect: Rect, text: &mut TextEngine, out: &mut DisplayList) {
-        let appearance = (rect, self.pointer, self.focused);
+        let appearance = (rect, self.pointer, self.focused, self.scroll);
         if let Some((built, list)) = &self.cache
             && *built == appearance
             && self.root.is_some()
@@ -215,7 +242,11 @@ impl AboutSurface {
         cx.theme = theme.clone();
 
         self.focus.begin();
-        let mut root = self.build(&theme, &self.focus);
+        let mut root = if self.automation {
+            self.build_automation(&theme, &self.focus)
+        } else {
+            self.build(&theme, &self.focus)
+        };
         root.measure(Size::new(rect.width, rect.height), &mut cx);
         root.place(rect, &mut cx);
         root.draw(&mut cx, list);
@@ -228,6 +259,96 @@ impl AboutSurface {
     /// How many display lists this surface has built rather than reused.
     pub fn builds(&self) -> u64 {
         self.builds
+    }
+
+    fn build_automation(&self, theme: &Theme, focus: &Focus) -> Child<Action> {
+        let prose = |content: &'static str| -> Child<Action> {
+            Box::new(Paragraph::new(content, theme.font_size, theme.ink_dim).described())
+        };
+        let heading = |content: &'static str| -> Child<Action> {
+            Box::new(Paragraph::new(content, theme.font_size + 3.0, theme.ink).described())
+        };
+        let protocol = |name, description, command, copy| {
+            controls::card_plain(
+                theme,
+                vec![
+                    heading(name),
+                    prose(description),
+                    Box::new(Background::new(
+                        theme.surface_sunken,
+                        theme.radius,
+                        Box::new(Padding::new(
+                            Insets::all(theme.inset),
+                            Box::new(
+                                Paragraph::new(command, theme.font_size, theme.ink).described(),
+                            ),
+                        )),
+                    )),
+                    Box::new(Align::left(controls::button(
+                        theme,
+                        focus,
+                        Action::CopyCommand(command),
+                        copy,
+                        controls::Emphasis::Normal,
+                        true,
+                    ))),
+                ],
+            )
+        };
+        let column = Box::new(Stack::column(
+            theme.inset * 2.0,
+            vec![
+                Box::new(
+                    Paragraph::new("LOCAL AUTOMATION", theme.font_size_small, theme.accent)
+                        .described(),
+                ),
+                Box::new(
+                    Paragraph::new(
+                        "A browser your agent can read",
+                        theme.font_size + 17.0,
+                        theme.ink,
+                    )
+                    .described(),
+                ),
+                prose(
+                    "Read a page as Markdown, find controls by name, work across tabs, and verify the result with a screenshot.",
+                ),
+                protocol(
+                    "MCP for agents",
+                    "Run Otlyra as a local MCP server. Add --window to inspect the toolbar and browser interface offscreen.",
+                    "otlyra --mcp",
+                    "Copy MCP command",
+                ),
+                protocol(
+                    "WebDriver BiDi",
+                    "Use the printed loopback address in your driver. Port 0 picks a free port; browser.close stops the process.",
+                    "otlyra --bidi 0",
+                    "Copy BiDi command",
+                ),
+                controls::card_plain(
+                    theme,
+                    vec![
+                        heading("Separate from your regular profile"),
+                        prose(
+                            "Automation starts in memory. It does not open your usual cookies, bookmarks, preferences, or caches. Otlyra does not send telemetry; pages can still make network requests.",
+                        ),
+                    ],
+                ),
+            ],
+        ));
+        let centered = Box::new(Stack::row(
+            0.0,
+            vec![
+                Box::new(Flex::new(1.0, Box::new(Gap::new(0.0, 0.0)))),
+                Box::new(crate::widget::Fixed::width(620.0, column)),
+                Box::new(Flex::new(1.0, Box::new(Gap::new(0.0, 0.0)))),
+            ],
+        ));
+        Box::new(Scroll::new(
+            self.scroll,
+            self.overflow.clone(),
+            Box::new(Padding::new(Insets::all(theme.inset * 3.0), centered)),
+        ))
     }
 
     fn build(&self, theme: &Theme, focus: &Focus) -> Child<Action> {

@@ -286,9 +286,16 @@ pub(crate) struct WindowTree {
     wrapped: Option<bool>,
     described: Vec<Described>,
     chrome_len: usize,
+    content_x: f64,
+    published_content_x: f64,
 }
 
 impl WindowTree {
+    /// Native chrome may give content its own local origin next to the sidebar.
+    pub(crate) fn set_content_x(&mut self, x: f64) {
+        self.content_x = x;
+    }
+
     pub(crate) fn update(
         &mut self,
         chrome: &[Described],
@@ -328,7 +335,8 @@ impl WindowTree {
             .root
             .as_ref()
             .is_none_or(|root| root.label() != Some(title));
-        if !document_changed && !descriptions_changed && !title_changed {
+        let content_moved = self.content_x != self.published_content_x;
+        if !document_changed && !descriptions_changed && !title_changed && !content_moved {
             if self.focus == Some(focus) {
                 return None;
             }
@@ -346,6 +354,7 @@ impl WindowTree {
                 let mut node = node.clone();
                 let id = if *id == ROOT {
                     node.set_label(title.to_owned());
+                    move_content_node(&mut node, self.content_x);
                     self.page_root = Some(node.clone());
                     NodeId(INTERFACE_BASE - 1)
                 } else {
@@ -354,15 +363,19 @@ impl WindowTree {
                 nodes.push((id, node));
             }
         } else if let Some(root) = &mut self.page_root
-            && root.label() != Some(title)
+            && (root.label() != Some(title) || content_moved)
         {
             root.set_label(title.to_owned());
+            move_content_node(root, self.content_x);
             nodes.push((NodeId(INTERFACE_BASE - 1), root.clone()));
         }
         let mut next_interface = Vec::with_capacity(count);
         let mut children = Vec::with_capacity(count + 1);
         for (index, described) in chrome.iter().chain(content).enumerate() {
-            let node = node_for(described);
+            let mut node = node_for(described);
+            if index >= chrome.len() {
+                move_content_node(&mut node, self.content_x);
+            }
             let id = described_node(index);
             if initial || self.interface.get(index) != Some(&node) {
                 nodes.push((id, node.clone()));
@@ -387,12 +400,21 @@ impl WindowTree {
         self.wrapped = Some(true);
         self.described = chrome.iter().chain(content).cloned().collect();
         self.chrome_len = chrome.len();
+        self.published_content_x = self.content_x;
         (!unchanged).then_some(TreeUpdate {
             nodes,
             tree: initial.then(|| TreeInfo::new(ROOT)),
             tree_id: TreeId::ROOT,
             focus,
         })
+    }
+}
+
+fn move_content_node(node: &mut Node, x: f64) {
+    if x == 0.0 {
+        node.clear_transform();
+    } else {
+        node.set_transform(otlyra_platform::accesskit::Affine::translate((x, 0.0)));
     }
 }
 
